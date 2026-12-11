@@ -1,0 +1,103 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "netsentinel"
+dynamic = ["version"]
+description = "Standard-library-only TCP connect scanner with IPv4/IPv6 support and public-target safety controls."
+readme = "README.md"
+requires-python = ">=3.13"
+# No license is declared until one is chosen.
+dependencies = []
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Information Technology",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: System :: Networking",
+  "Typing :: Typed",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3",
+  "pytest-cov>=6.0",
+  "pytest-timeout>=2.3",
+  "ruff>=0.8",
+  "mypy>=1.13",
+]
+
+[project.scripts]
+netsentinel = "netsentinel.cli:main"
+
+[tool.hatch.version]
+path = "src/netsentinel/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/netsentinel"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/netsentinel", "tests", "README.md", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+# Lets the suite run from a source checkout; an editable install also works.
+# The timeout settings below need pytest-timeout: install the "dev" extra.
+pythonpath = ["src"]
+addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
+timeout = 60
+timeout_method = "thread"
+markers = [
+  "subprocess: starts a Python child process (no network access)",
+  "windows: assertions that only hold on Windows",
+  "loopback: real sockets bound to 127.0.0.1 or ::1 only (deselect with -m 'not loopback')",
+]
+filterwarnings = ["error"]
+
+[tool.coverage.run]
+# A path, so coverage works from a source checkout as well as an editable install.
+source = ["src/netsentinel"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 90
+show_missing = true
+exclude_also = [
+  "if TYPE_CHECKING:",
+  "if __name__ == .__main__.:",
+  "raise NotImplementedError",
+]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+src = ["src", "tests"]
+# The legacy root scanner.py is the original script, kept unchanged; the anchored
+# path leaves src/netsentinel/scanner.py checked.
+extend-exclude = [".venv", "./scanner.py"]
+
+[tool.ruff.lint]
+select = [
+  "E", "F", "W", "I", "B", "UP", "S", "BLE", "T20", "SIM",
+  "PT", "RET", "C4", "PL", "RUF", "TID", "PERF",
+]
+ignore = ["PLR2004", "PLR0913"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S603", "PLR2004", "PLC0415", "BLE001"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"socket.setdefaulttimeout".msg = "Set timeouts per socket with sock.settimeout()."
+"socket.create_connection".msg = "It re-resolves names and bypasses the safety check; connect to the resolved sockaddr."
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+warn_unreachable = true
+mypy_path = "src"
+packages = ["netsentinel"]
+exclude = ["^\\.venv/"]

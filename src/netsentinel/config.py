@@ -1,0 +1,91 @@
+"""Limits, defaults and the validated scan configuration.
+
+Pure data: nothing here reads environment variables, files or arguments.
+"""
+
+import math
+import socket
+from dataclasses import dataclass
+from typing import Final
+
+from netsentinel.errors import ConfigError
+
+DEFAULT_TIMEOUT: Final = 3.0
+MIN_TIMEOUT: Final = 0.05
+MAX_TIMEOUT: Final = 30.0
+
+DEFAULT_DNS_TIMEOUT: Final = 5.0
+MIN_DNS_TIMEOUT: Final = 0.05
+MAX_DNS_TIMEOUT: Final = 30.0
+
+MIN_PORT: Final = 1
+MAX_PORT: Final = 65535
+
+# Phase 1 limits for sequential scanning.
+# Upper bound on ports per invocation. Checked while parsing, before any range
+# is expanded; overlapping ranges count in full.
+MAX_PORTS: Final = 1024
+MAX_PORT_SPEC_LENGTH: Final = 4096
+
+MAX_TARGETS: Final = 64
+MAX_TARGET_LENGTH: Final = 255
+
+# Upper bound on (address, port) probes per invocation.
+MAX_TOTAL_PROBES: Final = 1024
+
+# Reports may only be written inside this directory, relative to the current
+# working directory.
+REPORTS_DIR: Final = "reports"
+
+# Upper bound on DNS lookups in flight at once. A timed-out lookup cannot be
+# cancelled, so this caps how many abandoned lookup threads can accumulate.
+MAX_CONCURRENT_DNS_LOOKUPS: Final = 8
+
+SUPPORTED_FAMILIES: Final = (socket.AF_INET, socket.AF_INET6)
+
+
+def check_seconds(value: object, *, name: str, minimum: float, maximum: float) -> float:
+    """Return ``value`` as a float if it is a finite number within bounds.
+
+    Raises:
+        ConfigError: if the value is not a real number, is NaN or infinite,
+            or lies outside ``[minimum, maximum]``.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"{name} must be a number of seconds")
+    try:
+        seconds = float(value)
+    except OverflowError:
+        raise ConfigError(f"{name} must be a finite number of seconds") from None
+    if not math.isfinite(seconds):
+        raise ConfigError(f"{name} must be a finite number of seconds")
+    if not minimum <= seconds <= maximum:
+        raise ConfigError(f"{name} must be between {minimum:g} and {maximum:g} seconds")
+    return seconds
+
+
+@dataclass(frozen=True, slots=True)
+class ScanConfig:
+    """Validated settings for one scan. An invalid instance cannot exist."""
+
+    timeout: float = DEFAULT_TIMEOUT
+    dns_timeout: float = DEFAULT_DNS_TIMEOUT
+    allow_public: bool = False
+    family: int | None = None
+
+    def __post_init__(self) -> None:
+        timeout = check_seconds(
+            self.timeout, name="timeout", minimum=MIN_TIMEOUT, maximum=MAX_TIMEOUT
+        )
+        dns_timeout = check_seconds(
+            self.dns_timeout,
+            name="dns timeout",
+            minimum=MIN_DNS_TIMEOUT,
+            maximum=MAX_DNS_TIMEOUT,
+        )
+        object.__setattr__(self, "timeout", timeout)
+        object.__setattr__(self, "dns_timeout", dns_timeout)
+        if not isinstance(self.allow_public, bool):
+            raise ConfigError("allow_public must be a boolean")
+        if self.family is not None and self.family not in SUPPORTED_FAMILIES:
+            raise ConfigError("family must be AF_INET, AF_INET6 or None")

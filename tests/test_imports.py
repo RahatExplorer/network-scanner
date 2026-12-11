@@ -1,0 +1,267 @@
+"""Importing the package must have no side effects, and modules must respect
+the approved dependency layering."""
+
+import ast
+import builtins
+import importlib
+import logging
+import os
+import pkgutil
+import socket
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import netsentinel
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+PACKAGE_DIR = SRC / "netsentinel"
+
+EXPECTED_MODULES = {
+    "netsentinel",
+    "netsentinel.__main__",
+    "netsentinel.cli",
+    "netsentinel.config",
+    "netsentinel.errors",
+    "netsentinel.models",
+    "netsentinel.reporter",
+    "netsentinel.resolver",
+    "netsentinel.safety",
+    "netsentinel.scanner",
+    "netsentinel.service",
+    "netsentinel.validator",
+}
+
+DISCOVERED = {"netsentinel"} | {
+    info.name for info in pkgutil.walk_packages(netsentinel.__path__, "netsentinel.")
+}
+ORDINARY_MODULES = sorted(DISCOVERED - {"netsentinel.__main__"})
+
+# Standard-library modules the package uses, imported up front so that patching
+# socket and threading below cannot break their own initialisation.
+STDLIB_PRELOAD = [
+    "argparse", "contextlib", "dataclasses", "datetime", "enum", "errno", "ipaddress",
+    "json", "logging", "math", "re", "socket", "threading", "time", "traceback", "typing",
+]
+
+
+def test_expected_modules_present() -> None:
+    assert DISCOVERED == EXPECTED_MODULES
+
+
+def test_init_is_minimal() -> None:
+    assert netsentinel.__all__ == ["__version__"]
+    assert netsentinel.__version__ == "0.1.0"
+    tree = ast.parse((PACKAGE_DIR / "__init__.py").read_text(encoding="utf-8"))
+    assert not any(isinstance(node, (ast.Import, ast.ImportFrom)) for node in tree.body)
+
+
+@pytest.mark.parametrize("name", ORDINARY_MODULES)
+def test_import_has_no_side_effects(
+    name: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for module in STDLIB_PRELOAD:
+        importlib.import_module(module)
+    for loaded in list(sys.modules):
+        if loaded == "netsentinel" or loaded.startswith("netsentinel."):
+            monkeypatch.delitem(sys.modules, loaded)
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"side effect while importing {name}")
+
+    monkeypatch.setattr(builtins, "input", forbidden)
+    monkeypatch.setattr(socket, "socket", forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(socket, "gethostbyname", forbidden)
+    monkeypatch.setattr(socket, "create_connection", forbidden)
+    monkeypatch.setattr(socket, "setdefaulttimeout", forbidden)
+    monkeypatch.setattr(threading.Thread, "start", forbidden)
+    monkeypatch.setattr(sys, "exit", forbidden)
+    monkeypatch.setattr(logging, "basicConfig", forbidden)
+    monkeypatch.setattr(os, "getenv", forbidden)
+
+    timeout_before = socket.getdefaulttimeout()
+    stdout_before, stderr_before = sys.stdout, sys.stderr
+    root_handlers = list(logging.getLogger().handlers)
+
+    importlib.import_module(name)  # Thread.start is patched, so no thread can start
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+    assert socket.getdefaulttimeout() == timeout_before
+    assert sys.stdout is stdout_before
+    assert sys.stderr is stderr_before
+    assert logging.getLogger().handlers == root_handlers
+    assert logging.getLogger("netsentinel").handlers == []
+
+
+@pytest.mark.subprocess
+def test_import_in_isolated_interpreter() -> None:
+    code = f"""
+import builtins, socket, sys, threading
+sys.path.insert(0, {str(SRC)!r})
+
+def forbidden(*args, **kwargs):
+    raise AssertionError("side effect during import")
+
+builtins.input = forbidden
+socket.socket = forbidden
+socket.getaddrinfo = forbidden
+socket.create_connection = forbidden
+socket.setdefaulttimeout = forbidden
+import importlib
+for name in {ORDINARY_MODULES!r}:
+    importlib.import_module(name)
+assert threading.active_count() == 1, threading.enumerate()
+assert socket.getdefaulttimeout() is None
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", code],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    assert result.stderr == ""
+
+
+# --- static checks ---------------------------------------------------------
+
+BANNED_CALLS = {"input", "print", "exit", "quit", "breakpoint", "eval", "exec"}
+BANNED_ATTRIBUTES = {
+    ("sys", "exit"),
+    ("os", "getenv"),
+    ("os", "environ"),
+    ("os", "system"),
+    ("socket", "setdefaulttimeout"),
+    ("socket", "create_connection"),
+    ("socket", "gethostbyname"),
+    ("logging", "basicConfig"),
+    ("signal", "signal"),
+}
+
+
+def _source_files() -> list[Path]:
+    return sorted(PACKAGE_DIR.glob("*.py"))
+
+
+@pytest.mark.parametrize("path", _source_files(), ids=lambda p: p.name)
+def test_no_banned_calls_or_attributes(path: Path) -> None:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    problems = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in BANNED_CALLS
+        ):
+            problems.append(f"line {node.lineno}: {node.func.id}()")
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and (node.value.id, node.attr) in BANNED_ATTRIBUTES
+        ):
+            problems.append(f"line {node.lineno}: {node.value.id}.{node.attr}")
+    assert problems == []
+
+
+TOP_LEVEL_CALLS_ALLOWED = {
+    "_v4",
+    "_v6",
+    "frozenset",
+    "ipaddress.IPv6Network",
+    "logging.getLogger",
+    "re.compile",
+    "threading.BoundedSemaphore",
+}
+
+
+def _call_name(func: ast.expr) -> str:
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return f"{_call_name(func.value)}.{func.attr}"
+    return "<dynamic>"
+
+
+@pytest.mark.parametrize(
+    "path", [p for p in _source_files() if p.name != "__main__.py"], ids=lambda p: p.name
+)
+def test_top_level_calls_are_inert(path: Path) -> None:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    calls = set()
+    for statement in tree.body:
+        if isinstance(statement, (ast.FunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom)):
+            continue
+        calls |= {
+            _call_name(node.func) for node in ast.walk(statement) if isinstance(node, ast.Call)
+        }
+    assert calls <= TOP_LEVEL_CALLS_ALLOWED
+
+
+ALLOWED_IMPORTS = {
+    "__init__": set(),
+    "errors": set(),
+    "config": {"errors"},
+    "models": set(),
+    "validator": {"errors", "config", "models"},
+    "resolver": {"errors", "config", "models"},
+    "safety": {"errors", "config", "models"},
+    "scanner": {"errors", "config", "models"},
+    "reporter": {"__init__", "errors", "models"},
+    "service": {"errors", "config", "models", "validator", "resolver", "safety", "scanner"},
+    "cli": {"__init__", "errors", "config", "models", "validator", "reporter", "service"},
+    "__main__": {"cli"},
+}
+
+
+def _package_imports(path: Path) -> set[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            if node.level:
+                found.add(node.module or "__init__")
+            elif node.module == "netsentinel":
+                found.add("__init__")
+            elif node.module and node.module.startswith("netsentinel."):
+                found.add(node.module.split(".")[1])
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "netsentinel":
+                    found.add("__init__")
+                elif alias.name.startswith("netsentinel."):
+                    found.add(alias.name.split(".")[1])
+    return found
+
+
+@pytest.mark.parametrize("path", _source_files(), ids=lambda p: p.name)
+def test_dependency_layering(path: Path) -> None:
+    assert _package_imports(path) <= ALLOWED_IMPORTS[path.stem]
+
+
+def test_layering_has_no_cycles() -> None:
+    graph = {path.stem: _package_imports(path) - {"__init__"} for path in _source_files()}
+    visiting: set[str] = set()
+    done: set[str] = set()
+
+    def visit(node: str) -> None:
+        assert node not in visiting, f"import cycle through {node}"
+        if node in done:
+            return
+        visiting.add(node)
+        for child in graph.get(node, set()):
+            visit(child)
+        visiting.remove(node)
+        done.add(node)
+
+    for module in graph:
+        visit(module)

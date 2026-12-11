@@ -1,0 +1,964 @@
+import builtins
+import io
+import json
+import logging
+import socket
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from netsentinel import __version__, cli
+from netsentinel.reporter import sanitize_ascii
+from netsentinel.service import ScanDeps
+
+
+@pytest.fixture(autouse=True)
+def no_console_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*_args: Any) -> str:
+        raise AssertionError("the CLI must never prompt for input")
+
+    monkeypatch.setattr(builtins, "input", forbidden)
+
+
+@pytest.fixture(autouse=True)
+def work_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Run every CLI test in an empty directory, so ./reports is per-test."""
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
+class Run:
+    def __init__(self, code: int, out: str, err: str) -> None:
+        self.code = code
+        self.out = out
+        self.err = err
+
+
+@pytest.fixture
+def run(
+    fake_dns: Callable[..., Any], fake_network: Callable[..., Any], fixed_now: Any
+) -> Callable[..., Run]:
+    def _run(argv: list[str], *, dns: Any = None, net: Any = None) -> Run:
+        out, err = io.StringIO(), io.StringIO()
+        deps = ScanDeps(
+            getaddrinfo=dns if dns is not None else fake_dns(),
+            socket_factory=net if net is not None else fake_network(),
+            now=fixed_now,
+        )
+        code = cli.main(argv, stdout=out, stderr=err, deps=deps)
+        return Run(code, out.getvalue(), err.getvalue())
+
+    return _run
+
+
+def test_exit_code_constants() -> None:
+    assert (
+        cli.EXIT_OK,
+        cli.EXIT_INTERNAL_ERROR,
+        cli.EXIT_USAGE,
+        cli.EXIT_SAFETY_REFUSAL,
+        cli.EXIT_UNRESOLVED,
+        cli.EXIT_INTERRUPTED,
+    ) == (0, 1, 2, 3, 4, 130)
+
+
+def test_help(run: Callable[..., Run]) -> None:
+    result = run(["--help"])
+    assert result.code == 0
+    assert result.out.startswith("usage: netsentinel")
+    for option in ("--ports", "--timeout", "--dns-timeout", "--allow-public", "--format"):
+        assert option in result.out
+    result.out.encode("ascii")
+
+
+def test_version(run: Callable[..., Run]) -> None:
+    result = run(["--version"])
+    assert result.code == 0
+    assert result.out.strip() == f"netsentinel {__version__}"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [],
+        ["127.0.0.1"],
+        ["-p", "80"],
+        ["-p", "80", "-4", "-6", "127.0.0.1"],
+        ["-p", "80", "--format", "csv", "127.0.0.1"],
+        ["-p", "80", "--allow", "127.0.0.1"],
+        ["-p", "80", "--unknown", "127.0.0.1"],
+    ],
+)
+def test_usage_errors(run: Callable[..., Run], argv: list[str]) -> None:
+    result = run(argv)
+    assert result.code == 2
+    assert "usage: netsentinel" in result.err
+    assert result.out == ""
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["-p", "0", "127.0.0.1"],
+        ["-p", "65536", "127.0.0.1"],
+        ["-p", "90-80", "127.0.0.1"],
+        ["-p", "abc", "127.0.0.1"],
+        ["-p", "80", "--timeout", "0.01", "127.0.0.1"],
+        ["-p", "80", "--timeout", "31", "127.0.0.1"],
+        ["-p", "80", "--timeout", "nan", "127.0.0.1"],
+        ["-p", "80", "--timeout", "inf", "127.0.0.1"],
+        ["-p", "80", "--dns-timeout", "0", "127.0.0.1"],
+        ["-p", "80", "127.1"],
+        ["-p", "80", "fe80::1%1"],
+        ["-p", "80", "10.0.0.0/8"],
+        ["-p", "80", "-4", "::1"],
+    ],
+)
+def test_validation_errors_exit_2_without_network(
+    run: Callable[..., Run], fake_dns: Callable[..., Any], fake_network: Callable[..., Any],
+    argv: list[str],
+) -> None:
+    dns, net = fake_dns(), fake_network()
+    result = run(argv, dns=dns, net=net)
+    assert result.code == 2
+    assert result.err.startswith("netsentinel: error: ")
+    assert dns.calls == []
+    assert net.connects == []
+
+
+@pytest.mark.parametrize("timeout", ["0.05", "30"])
+def test_timeout_bounds_accepted(
+    run: Callable[..., Run], fake_network: Callable[..., Any], timeout: str
+) -> None:
+    net = fake_network()
+    result = run(["-p", "80", "--timeout", timeout, "127.0.0.1"], net=net)
+    assert result.code == 0
+    assert net.sockets[0].timeout == float(timeout)
+
+
+def test_default_timeout_is_three_seconds(
+    run: Callable[..., Run], fake_network: Callable[..., Any]
+) -> None:
+    net = fake_network()
+    assert run(["-p", "80", "127.0.0.1"], net=net).code == 0
+    assert net.sockets[0].timeout == 3.0
+
+
+def test_help_states_three_second_default(run: Callable[..., Run]) -> None:
+    result = run(["--help"])
+    assert result.code == 0
+    assert "(default 3)" in " ".join(result.out.split())
+
+
+@pytest.mark.parametrize("timeout", ["0.5", "2", "10"])
+def test_timeout_option_overrides_default(
+    run: Callable[..., Run], fake_network: Callable[..., Any], timeout: str
+) -> None:
+    net = fake_network()
+    assert run(["-p", "80", "--timeout", timeout, "127.0.0.1"], net=net).code == 0
+    assert net.sockets[0].timeout == float(timeout)
+
+
+def test_successful_text_scan(run: Callable[..., Run], fake_network: Callable[..., Any]) -> None:
+    net = fake_network({("127.0.0.1", 22): None})
+    result = run(["-p", "22,23", "127.0.0.1"], net=net)
+    assert result.code == 0
+    assert result.err == ""
+    assert "open" in result.out
+    assert "Not shown: 1 closed" in result.out
+    result.out.encode("ascii")
+
+
+def test_show_closed(run: Callable[..., Run]) -> None:
+    result = run(["-p", "23", "--show-closed", "127.0.0.1"])
+    assert result.code == 0
+    assert "closed" in result.out.split("Summary:")[0]
+
+
+def test_json_output(run: Callable[..., Run], fake_network: Callable[..., Any]) -> None:
+    net = fake_network({("::1", 443): None})
+    result = run(["-p", "443", "--format", "json", "::1"], net=net)
+    assert result.code == 0
+    data = json.loads(result.out)
+    assert data["results"][0]["status"] == "open"
+    assert data["results"][0]["address"] == "::1"
+
+
+def test_public_target_refused_exit_3(
+    run: Callable[..., Run], fake_network: Callable[..., Any]
+) -> None:
+    net = fake_network()
+    result = run(["-p", "80", "8.8.8.8"], net=net)
+    assert result.code == 3
+    assert "--allow-public" in result.err
+    assert net.connects == []
+    assert result.out == ""
+
+
+def test_public_target_allowed_with_flag(
+    run: Callable[..., Run], fake_network: Callable[..., Any]
+) -> None:
+    net = fake_network()
+    result = run(["-p", "80", "--allow-public", "8.8.8.8"], net=net)
+    assert result.code == 0
+    assert net.endpoints == [("8.8.8.8", 80)]
+
+
+@pytest.mark.parametrize("allow_public", [False, True])
+@pytest.mark.parametrize(
+    "target",
+    [
+        "0.0.0.0",  # noqa: S104 - address under test; nothing binds to it
+        "::",
+        "255.255.255.255",
+        "224.0.0.1",
+        "ff02::1",
+        "240.0.0.1",
+        "198.18.0.1",
+        "169.254.169.254",
+        "fe80::1",
+        "100.64.0.1",
+        "192.0.2.1",
+        "2001:db8::1",
+        "64:ff9b::808:808",
+        "2002:808:808::1",
+        "::ffff:169.254.169.254",
+    ],
+)
+def test_never_scanned_categories_exit_3(  # noqa: PLR0917 - pytest passes by name
+    run: Callable[..., Run],
+    fake_dns: Callable[..., Any],
+    fake_network: Callable[..., Any],
+    tmp_path: Path,
+    target: str,
+    allow_public: bool,
+) -> None:
+    dns, net = fake_dns(), fake_network()
+    report = tmp_path / "reports" / "report.txt"
+    argv = ["-p", "80", "-o", "report.txt", target]
+    if allow_public:
+        argv.insert(0, "--allow-public")
+    result = run(argv, dns=dns, net=net)
+    assert result.code == 3
+    assert "refusing to scan" in result.err
+    assert dns.calls == []
+    assert net.connects == []
+    assert not report.exists()
+    assert not report.parent.exists()  # ./reports is not created for a refused run
+    assert result.out == ""
+
+
+def test_ipv4_mapped_public_literal_needs_flag(
+    run: Callable[..., Run], fake_network: Callable[..., Any]
+) -> None:
+    net = fake_network()
+    assert run(["-p", "80", "::ffff:8.8.8.8"], net=net).code == 3
+    assert net.connects == []
+    assert run(["-p", "80", "--allow-public", "::ffff:8.8.8.8"], net=net).code == 0
+    assert net.connects == [(socket.AF_INET, ("8.8.8.8", 80))]
+
+
+def test_zone_identifier_from_dns_refused(
+    run: Callable[..., Run], fake_dns: Callable[..., Any], fake_network: Callable[..., Any]
+) -> None:
+    raw = [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fe80::1", 0, 0, 5))]
+    dns, net = fake_dns({"ll.test": raw}, raw=True), fake_network()
+    result = run(["-p", "80", "ll.test"], dns=dns, net=net)
+    assert result.code == 3
+    assert "zone" in result.err
+    assert net.connects == []
+
+
+def test_system_exit_from_probe_is_not_swallowed(
+    run: Callable[..., Run], fake_network: Callable[..., Any]
+) -> None:
+    net = fake_network({("127.0.0.1", 80): SystemExit})
+    with pytest.raises(SystemExit):
+        run(["-p", "80", "127.0.0.1"], net=net)
+
+
+def test_ipv4_flag(
+    run: Callable[..., Run], fake_dns: Callable[..., Any], fake_network: Callable[..., Any]
+) -> None:
+    dns = fake_dns({"localhost": ["127.0.0.1", "::1"]})
+    net = fake_network()
+    assert run(["-p", "80", "-4", "localhost"], dns=dns, net=net).code == 0
+    assert dns.calls[0][2] == socket.AF_UNSPEC
+    assert net.endpoints == [("127.0.0.1", 80)]
+
+
+def test_verbose_output_is_ascii_for_localized_dns_errors(
+    run: Callable[..., Run], fake_dns: Callable[..., Any]
+) -> None:
+    dns = fake_dns(
+        {
+            "ok.test": ["10.0.0.5"],
+            "bad.test": socket.gaierror(11001, "Der Host ist unbekannt – ü"),  # noqa: RUF001 - test data
+        }
+    )
+    result = run(["-v", "-p", "80", "bad.test", "ok.test"], dns=dns)
+    assert result.code == 0
+    result.err.encode("ascii")
+    result.out.encode("ascii")
+    assert "\\u2013" in result.err
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "line one\nnetsentinel: INFO: forged entry",
+        "carriage\rnetsentinel: INFO: forged entry",
+        "crlf\r\nnetsentinel: INFO: forged entry",
+        "unicode separator\u2028netsentinel: INFO: forged entry",
+        "caf\u00e9 \u2013 \U0001f600 \x1b[31mred",
+    ],
+)
+def test_log_formatter_emits_one_ascii_line(message: str) -> None:
+    formatter = cli._AsciiFormatter("netsentinel: %(levelname)s: %(message)s")
+    record = logging.LogRecord("netsentinel", logging.DEBUG, __file__, 1, "%s", (message,), None)
+    line = formatter.format(record)
+    line.encode("ascii")
+    assert "\n" not in line
+    assert "\r" not in line
+    assert line.isprintable()
+    assert line.splitlines() == [line]  # one line, under every line-break rule
+    assert line.startswith("netsentinel: DEBUG: ")
+
+
+def test_log_formatter_escapes_controls_and_non_ascii() -> None:
+    formatter = cli._AsciiFormatter("%(message)s")
+    message = "a\nb\rc\u00e9\\"
+    record = logging.LogRecord("netsentinel", logging.DEBUG, __file__, 1, message, None, None)
+    assert formatter.format(record) == "a\\nb\\rc\\xe9\\\\"
+
+
+def test_verbose_dns_error_cannot_forge_log_lines(
+    run: Callable[..., Run], fake_dns: Callable[..., Any]
+) -> None:
+    dns = fake_dns(
+        {
+            "ok.test": ["10.0.0.5"],
+            "bad.test": socket.gaierror(11001, "unknown\r\nnetsentinel: INFO: forged \u00fc"),
+        }
+    )
+    result = run(["-v", "-p", "80", "bad.test", "ok.test"], dns=dns)
+    assert result.code == 0
+    result.err.encode("ascii")
+    lines = result.err.splitlines()
+    assert not any(line.startswith("netsentinel: INFO: forged") for line in lines)
+    (logged,) = [line for line in lines if "bad.test" in line and "forged" in line]
+    assert "\\r\\nnetsentinel: INFO: forged \\xfc" in logged
+
+
+def test_reserved_target_refused_even_with_flag(
+    run: Callable[..., Run], fake_network: Callable[..., Any]
+) -> None:
+    net = fake_network()
+    result = run(["-p", "80", "--allow-public", "169.254.169.254"], net=net)
+    assert result.code == 3
+    assert net.connects == []
+
+
+def test_mixed_dns_answer_refused(
+    run: Callable[..., Run], fake_dns: Callable[..., Any], fake_network: Callable[..., Any]
+) -> None:
+    dns = fake_dns({"split.test": ["10.0.0.5", "8.8.8.8"]})
+    net = fake_network()
+    result = run(["-p", "80", "--allow-public", "split.test"], dns=dns, net=net)
+    assert result.code == 3
+    assert "public and" in result.err
+    assert net.connects == []
+
+
+def test_no_target_resolved_exit_4(run: Callable[..., Run]) -> None:
+    result = run(["-p", "80", "missing.test"])
+    assert result.code == 4
+    assert "missing.test" in result.err
+    assert result.out == ""
+
+
+def test_partly_resolved_exit_0(run: Callable[..., Run], fake_dns: Callable[..., Any]) -> None:
+    dns = fake_dns({"good.test": ["10.0.0.5"]})
+    result = run(["-p", "80", "missing.test", "good.test"], dns=dns)
+    assert result.code == 0
+    assert "unresolved" in result.out
+
+
+def test_family_flags(
+    run: Callable[..., Run], fake_dns: Callable[..., Any], fake_network: Callable[..., Any]
+) -> None:
+    dns = fake_dns({"localhost": ["127.0.0.1", "::1"]})
+    net = fake_network()
+    assert run(["-p", "80", "-6", "localhost"], dns=dns, net=net).code == 0
+    assert dns.calls[0][2] == socket.AF_UNSPEC
+    assert net.endpoints == [("::1", 80)]
+
+
+@pytest.mark.parametrize("flag", ["-4", "-6"])
+def test_mixed_answers_refused_with_family_flag(
+    run: Callable[..., Run], fake_dns: Callable[..., Any], fake_network: Callable[..., Any],
+    flag: str,
+) -> None:
+    dns = fake_dns({"split.test": ["10.0.0.5", "fd00::5", "8.8.8.8", "2606:4700::1"]})
+    net = fake_network()
+    result = run(["-p", "80", flag, "--allow-public", "split.test"], dns=dns, net=net)
+    assert result.code == 3
+    assert "public and" in result.err
+    assert net.connects == []
+
+
+def test_keyboard_interrupt_reports_partial_results_on_stdout(
+    run: Callable[..., Run], fake_network: Callable[..., Any]
+) -> None:
+    net = fake_network({("127.0.0.1", 22): None, ("127.0.0.1", 80): KeyboardInterrupt})
+    result = run(["-p", "22,23,80,443", "--show-closed", "127.0.0.1"], net=net)
+    assert result.code == 130
+    assert result.err == "netsentinel: interrupted; reporting partial results\n"
+    assert "INTERRUPTED: partial results" in result.out
+    table = result.out.split("Summary:")[0]
+    assert "22" in table
+    assert "open" in table
+    assert "23" in table
+    assert "closed" in table
+    assert "443" not in table
+    assert "1 open, 1 closed" in result.out
+
+
+def test_keyboard_interrupt_partial_json_report_to_file(
+    run: Callable[..., Run], fake_network: Callable[..., Any], work_dir: Path
+) -> None:
+    net = fake_network({("127.0.0.1", 22): None, ("127.0.0.1", 80): KeyboardInterrupt})
+    result = run(["-p", "22,80", "--format", "json", "-o", "partial.json", "127.0.0.1"], net=net)
+    assert result.code == 130
+    assert result.out == ""
+    data = json.loads((work_dir / "reports" / "partial.json").read_text(encoding="utf-8"))
+    assert data["interrupted"] is True
+    assert [(r["port"], r["status"]) for r in data["results"]] == [(22, "open")]
+
+
+def test_keyboard_interrupt_before_scanning_exit_130(
+    run: Callable[..., Run], fake_dns: Callable[..., Any]
+) -> None:
+    dns = fake_dns({"host.test": KeyboardInterrupt()})
+    result = run(["-p", "80", "host.test"], dns=dns)
+    assert result.code == 130
+    assert result.err == "netsentinel: interrupted\n"
+    assert result.out == ""
+
+
+def test_unexpected_error_exit_1_without_traceback(
+    run: Callable[..., Run], fake_network: Callable[..., Any]
+) -> None:
+    net = fake_network({("127.0.0.1", 80): RuntimeError("kaboom")})
+    result = run(["-p", "80", "127.0.0.1"], net=net)
+    assert result.code == 1
+    assert "internal error: RuntimeError: kaboom" in result.err
+    assert "Traceback" not in result.err
+
+
+def test_verbose_shows_traceback_and_cleans_up_logging(
+    run: Callable[..., Run], fake_network: Callable[..., Any]
+) -> None:
+    logger = logging.getLogger("netsentinel")
+    handlers_before = list(logger.handlers)
+    level_before = logger.level
+    net = fake_network({("127.0.0.1", 80): RuntimeError("kaboom")})
+    result = run(["-v", "-p", "80", "127.0.0.1"], net=net)
+    assert result.code == 1
+    assert "Traceback" in result.err
+    assert logger.handlers == handlers_before
+    assert logger.level == level_before
+
+
+def test_verbose_logs_resolution(run: Callable[..., Run], fake_dns: Callable[..., Any]) -> None:
+    dns = fake_dns({"host.test": ["10.0.0.5"]})
+    result = run(["-v", "-p", "80", "host.test"], dns=dns)
+    assert result.code == 0
+    assert "resolved host.test to 10.0.0.5" in result.err
+
+
+def _assert_reported_destination(err: str, target: Path) -> None:
+    """stderr names the real destination (escaped like all output), never None."""
+    prefix = "netsentinel: report written to "
+    assert err == f"{prefix}{sanitize_ascii(str(target))}\n"
+    shown = err[len(prefix) : -1].replace("\\\\", "\\")  # undo backslash escaping
+    assert Path(shown) == target
+    assert Path(shown).is_file()
+    assert "None" not in err
+
+
+def test_output_file_written_inside_reports_dir(run: Callable[..., Run], work_dir: Path) -> None:
+    assert not (work_dir / "reports").exists()
+    result = run(["-p", "80", "--format", "json", "-o", "report.json", "127.0.0.1"])
+    assert result.code == 0
+    assert result.out == ""
+    target = work_dir / "reports" / "report.json"
+    assert json.loads(target.read_text(encoding="utf-8"))["tool"] == "netsentinel"
+    _assert_reported_destination(result.err, target)
+
+
+def test_forced_report_names_its_destination(run: Callable[..., Run], work_dir: Path) -> None:
+    target = work_dir / "reports" / "forced.txt"
+    target.parent.mkdir()
+    target.write_text("old\n", encoding="utf-8")
+    result = run(["-p", "80", "--force", "-o", "forced.txt", "127.0.0.1"])
+    assert result.code == 0
+    _assert_reported_destination(result.err, target)
+
+
+def test_forced_write_failure_keeps_original_and_removes_temp_file(
+    run: Callable[..., Run], monkeypatch: pytest.MonkeyPatch, work_dir: Path
+) -> None:
+    reports = work_dir / "reports"
+    reports.mkdir()
+    original = reports / "scan.txt"
+    original.write_text("original report\n", encoding="utf-8")
+    replaced: list[tuple[str, str]] = []
+
+    def failing_replace(src: Any, dst: Any) -> None:
+        replaced.append((str(src), str(dst)))
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(cli.os, "replace", failing_replace)
+    result = run(["-p", "80", "--force", "-o", "scan.txt", "127.0.0.1"])
+    assert result.code == 1
+    assert "could not write report" in result.err
+    assert "Access is denied" in result.err
+    assert "report written to" not in result.err
+    assert len(replaced) == 1  # the atomic replace really was attempted
+    assert Path(replaced[0][0]).name.startswith(".netsentinel-")
+    assert original.read_text(encoding="utf-8") == "original report\n"
+    assert list(reports.glob(".netsentinel-*.tmp")) == []
+    assert sorted(p.name for p in reports.iterdir()) == ["scan.txt"]
+
+
+def test_exclusive_create_does_not_overwrite_a_file_that_appears(
+    run: Callable[..., Run], monkeypatch: pytest.MonkeyPatch, work_dir: Path
+) -> None:
+    """Exercises the open(..., "x") FileExistsError branch directly.
+
+    The pre-write checks pass; the file appears just before the exclusive
+    open, which is exactly the interval those checks cannot cover.
+    """
+    reports = work_dir / "reports"
+    reports.mkdir()
+    target = reports / "late.txt"
+    real_open = open
+    modes: list[str] = []
+
+    def open_after_racer(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if Path(file) == target and mode == "x":
+            modes.append(mode)
+            target.write_text("someone else's file\n", encoding="utf-8")
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", open_after_racer)
+    result = run(["-p", "80", "-o", "late.txt", "127.0.0.1"])
+    assert modes == ["x"]
+    assert result.code == 1
+    assert "already exists; use --force to overwrite" in result.err
+    assert "report not written" not in result.err  # not caught by the earlier checks
+    assert target.read_text(encoding="utf-8") == "someone else's file\n"
+
+
+def test_output_file_in_existing_subdirectory_and_absolute_inside(
+    run: Callable[..., Run], work_dir: Path
+) -> None:
+    (work_dir / "reports" / "2026").mkdir(parents=True)
+    assert run(["-p", "80", "-o", "2026/a.txt", "127.0.0.1"]).code == 0
+    assert (work_dir / "reports" / "2026" / "a.txt").is_file()
+    absolute = work_dir / "reports" / "b.txt"
+    assert run(["-p", "80", "-o", str(absolute), "127.0.0.1"]).code == 0
+    assert absolute.is_file()
+
+
+def test_existing_report_requires_force(
+    run: Callable[..., Run], fake_network: Callable[..., Any], work_dir: Path
+) -> None:
+    reports = work_dir / "reports"
+    reports.mkdir()
+    existing = reports / "scan.txt"
+    existing.write_text("previous report\n", encoding="utf-8")
+
+    net = fake_network()
+    result = run(["-p", "80", "-o", "scan.txt", "127.0.0.1"], net=net)
+    assert result.code == 2
+    assert "already exists; use --force" in result.err
+    assert net.connects == []
+    assert existing.read_text(encoding="utf-8") == "previous report\n"
+
+    result = run(["-p", "80", "--force", "-o", "scan.txt", "127.0.0.1"])
+    assert result.code == 0
+    assert "NetSentinel" in existing.read_text(encoding="utf-8")
+    assert sorted(p.name for p in reports.iterdir()) == ["scan.txt"]  # no temp files left
+
+
+def test_report_created_between_check_and_write_is_not_overwritten(
+    run: Callable[..., Run],
+    fake_network: Callable[..., Any],
+    work_dir: Path,
+) -> None:
+    (work_dir / "reports").mkdir()
+    target = work_dir / "reports" / "race.txt"
+
+    class RacingNetwork:
+        def __init__(self) -> None:
+            self.inner = fake_network()
+
+        def __call__(self, family: int, type_: int) -> Any:
+            target.write_text("created by someone else\n", encoding="utf-8")
+            return self.inner(family, type_)
+
+    result = run(["-p", "80", "-o", "race.txt", "127.0.0.1"], net=RacingNetwork())
+    assert result.code == 1
+    assert "already exists" in result.err
+    assert target.read_text(encoding="utf-8") == "created by someone else\n"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "missing-dir/report.txt",
+        "../escape.txt",
+        "sub/../../escape.txt",
+        "..\\escape.txt",
+        "a/../b.txt",
+        "\\\\server\\share\\report.txt",
+        "//server/share/report.txt",
+        "\\\\?\\C:\\report.txt",
+        "\\\\.\\NUL",
+        "NUL",
+        "con.txt",
+        "Aux.json",
+        "COM1",
+        "lpt9.txt",
+        "report.txt:hidden",
+        "C:report.txt",
+        "rep\x00ort.txt",
+    ],
+)
+def test_unsafe_report_paths_rejected_before_scanning(
+    run: Callable[..., Run], fake_network: Callable[..., Any], work_dir: Path, path: str
+) -> None:
+    net = fake_network()
+    result = run(["-p", "80", "-o", path, "127.0.0.1"], net=net)
+    assert result.code == 2
+    assert result.err.startswith("netsentinel: error: ")
+    assert net.connects == []
+    assert not (work_dir / "escape.txt").exists()
+
+
+def test_absolute_path_outside_reports_rejected(
+    run: Callable[..., Run], fake_network: Callable[..., Any], work_dir: Path
+) -> None:
+    net = fake_network()
+    outside = work_dir / "outside.txt"
+    result = run(["-p", "80", "-o", str(outside), "127.0.0.1"], net=net)
+    assert result.code == 2
+    assert "inside" in result.err
+    assert not outside.exists()
+    assert net.connects == []
+
+
+def test_reports_dir_itself_cannot_be_the_target(
+    run: Callable[..., Run], work_dir: Path
+) -> None:
+    (work_dir / "reports").mkdir()
+    assert run(["-p", "80", "-o", str(work_dir / "reports"), "127.0.0.1"]).code == 2
+    assert run(["-p", "80", "-o", ".", "127.0.0.1"]).code == 2
+
+
+def test_directory_as_report_rejected(run: Callable[..., Run], work_dir: Path) -> None:
+    (work_dir / "reports" / "sub").mkdir(parents=True)
+    result = run(["-p", "80", "--force", "-o", "sub", "127.0.0.1"])
+    assert result.code == 2
+    assert "not a regular file" in result.err
+
+
+def _make_symlink(link: Path, target: Path, *, directory: bool) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create symlinks here: {exc}")
+
+
+def test_symlinked_directory_escape_rejected(
+    run: Callable[..., Run], fake_network: Callable[..., Any], work_dir: Path
+) -> None:
+    outside = work_dir / "outside"
+    outside.mkdir()
+    (work_dir / "reports").mkdir()
+    _make_symlink(work_dir / "reports" / "link", outside, directory=True)
+    net = fake_network()
+    result = run(["-p", "80", "-o", "link/report.txt", "127.0.0.1"], net=net)
+    assert result.code == 2
+    assert "link" in result.err
+    assert list(outside.iterdir()) == []
+    assert net.connects == []
+
+
+def test_symlinked_file_escape_rejected_even_with_force(
+    run: Callable[..., Run], work_dir: Path
+) -> None:
+    victim = work_dir / "victim.txt"
+    victim.write_text("do not touch\n", encoding="utf-8")
+    (work_dir / "reports").mkdir()
+    _make_symlink(work_dir / "reports" / "report.txt", victim, directory=False)
+    result = run(["-p", "80", "--force", "-o", "report.txt", "127.0.0.1"])
+    assert result.code == 2
+    assert victim.read_text(encoding="utf-8") == "do not touch\n"
+
+
+def test_symlink_pointing_inside_is_still_rejected(
+    run: Callable[..., Run], work_dir: Path
+) -> None:
+    real = work_dir / "reports" / "real"
+    real.mkdir(parents=True)
+    _make_symlink(work_dir / "reports" / "alias", real, directory=True)
+    assert run(["-p", "80", "-o", "alias/r.txt", "127.0.0.1"]).code == 2
+
+
+def test_symlinked_reports_directory_rejected(run: Callable[..., Run], work_dir: Path) -> None:
+    elsewhere = work_dir / "elsewhere"
+    elsewhere.mkdir()
+    _make_symlink(work_dir / "reports", elsewhere, directory=True)
+    result = run(["-p", "80", "-o", "r.txt", "127.0.0.1"])
+    assert result.code == 2
+    assert list(elsewhere.iterdir()) == []
+
+
+@pytest.mark.parametrize("link_name", ["reports", "reports/sub", "reports/sub/r.txt"])
+def test_link_detection_without_symlink_privilege(
+    run: Callable[..., Run],
+    monkeypatch: pytest.MonkeyPatch,
+    fake_network: Callable[..., Any],
+    work_dir: Path,
+    link_name: str,
+) -> None:
+    """Exercises the link checks where creating real symlinks is not permitted."""
+    (work_dir / "reports" / "sub").mkdir(parents=True)
+    pretend = (work_dir / link_name).absolute()
+    real_is_symlink = Path.is_symlink
+
+    def is_symlink(self: Path) -> bool:
+        return self.absolute() == pretend or real_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", is_symlink)
+    net = fake_network()
+    result = run(["-p", "80", "--force", "-o", "sub/r.txt", "127.0.0.1"], net=net)
+    assert result.code == 2
+    assert "link" in result.err
+    assert net.connects == []
+    assert not (work_dir / "reports" / "sub" / "r.txt").exists()
+
+
+@pytest.mark.windows
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows-only")
+def test_junction_escape_rejected(run: Callable[..., Run], work_dir: Path) -> None:
+    import _winapi  # type: ignore[import-not-found]
+
+    outside = work_dir / "outside"
+    outside.mkdir()
+    (work_dir / "reports").mkdir()
+    _winapi.CreateJunction(str(outside), str(work_dir / "reports" / "junction"))
+    result = run(["-p", "80", "-o", "junction/report.txt", "127.0.0.1"])
+    assert result.code == 2
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["-p", "0", "127.0.0.1"],  # bad port
+        ["-p", "80", "--timeout", "99", "127.0.0.1"],  # bad timeout
+        ["-p", "80", "printer"],  # bad target
+        ["-p", "80", "8.8.8.8"],  # safety refusal
+        ["-p", "80", "missing.test"],  # nothing resolved
+        ["-p", "1-1024", "127.0.0.1", "10.0.0.5"],  # probe cap
+    ],
+)
+def test_reports_dir_not_created_unless_a_report_is_written(
+    run: Callable[..., Run], fake_network: Callable[..., Any], work_dir: Path, argv: list[str]
+) -> None:
+    net = fake_network()
+    result = run(["-o", "r.txt", *argv], net=net)
+    assert result.code in (2, 3, 4)
+    assert not (work_dir / "reports").exists()
+    assert net.connects == []
+
+
+def test_reports_dir_not_created_for_missing_subdirectory(
+    run: Callable[..., Run], work_dir: Path
+) -> None:
+    result = run(["-p", "80", "-o", "sub/r.txt", "127.0.0.1"])
+    assert result.code == 2
+    assert "does not exist" in result.err
+    assert not (work_dir / "reports").exists()
+
+
+class _ChangeDuringScan:
+    """Socket factory that changes the filesystem once, while the scan runs."""
+
+    def __init__(self, inner: Any, action: Callable[[], None]) -> None:
+        self.inner = inner
+        self.action: Callable[[], None] | None = action
+
+    def __call__(self, family: int, type_: int) -> Any:
+        if self.action is not None:
+            action, self.action = self.action, None
+            action()
+        return self.inner(family, type_)
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_link_appearing_during_scan_is_caught_before_writing(
+    run: Callable[..., Run],
+    monkeypatch: pytest.MonkeyPatch,
+    fake_network: Callable[..., Any],
+    work_dir: Path,
+    force: bool,
+) -> None:
+    sub = work_dir / "reports" / "sub"
+    sub.mkdir(parents=True)
+    links: set[Path] = set()
+    real_is_symlink = Path.is_symlink
+    monkeypatch.setattr(
+        Path, "is_symlink", lambda self: self.absolute() in links or real_is_symlink(self)
+    )
+    net = _ChangeDuringScan(fake_network(), lambda: links.add(sub.absolute()))
+    argv = ["-p", "80", "-o", "sub/r.txt", "127.0.0.1"]
+    result = run(["--force", *argv] if force else argv, net=net)
+    assert result.code == 1
+    assert "report not written" in result.err
+    assert "link" in result.err
+    assert list(sub.iterdir()) == []
+
+
+def test_reports_root_replaced_during_scan_is_caught(
+    run: Callable[..., Run], fake_network: Callable[..., Any], work_dir: Path
+) -> None:
+    reports = work_dir / "reports"
+    reports.mkdir()
+
+    def replace_with_file() -> None:
+        reports.rmdir()
+        reports.write_text("not a directory\n", encoding="utf-8")
+
+    net = _ChangeDuringScan(fake_network(), replace_with_file)
+    result = run(["-p", "80", "-o", "r.txt", "127.0.0.1"], net=net)
+    assert result.code == 1
+    assert "not a directory" in result.err
+    assert reports.read_text(encoding="utf-8") == "not a directory\n"
+
+
+def test_partial_report_is_revalidated_too(
+    run: Callable[..., Run],
+    monkeypatch: pytest.MonkeyPatch,
+    fake_network: Callable[..., Any],
+    work_dir: Path,
+) -> None:
+    sub = work_dir / "reports" / "sub"
+    sub.mkdir(parents=True)
+    links: set[Path] = set()
+    real_is_symlink = Path.is_symlink
+    monkeypatch.setattr(
+        Path, "is_symlink", lambda self: self.absolute() in links or real_is_symlink(self)
+    )
+    inner = fake_network({("127.0.0.1", 81): KeyboardInterrupt})
+    net = _ChangeDuringScan(inner, lambda: links.add(sub.absolute()))
+    result = run(["-p", "80,81", "-o", "sub/r.txt", "127.0.0.1"], net=net)
+    assert result.code == 130
+    assert "report not written" in result.err
+    assert list(sub.iterdir()) == []
+
+
+@pytest.mark.windows
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows-only")
+def test_junction_swapped_in_during_scan_is_caught(
+    run: Callable[..., Run], fake_network: Callable[..., Any], work_dir: Path
+) -> None:
+    import _winapi  # type: ignore[import-not-found]
+
+    outside = work_dir / "outside"
+    outside.mkdir()
+    sub = work_dir / "reports" / "sub"
+    sub.mkdir(parents=True)
+
+    def swap() -> None:
+        sub.rmdir()
+        _winapi.CreateJunction(str(outside), str(sub))
+
+    net = _ChangeDuringScan(fake_network(), swap)
+    result = run(["-p", "80", "-o", "sub/r.txt", "127.0.0.1"], net=net)
+    assert result.code == 1
+    assert "report not written" in result.err
+    assert list(outside.iterdir()) == []
+
+
+def test_write_failure_after_scan_exit_1(
+    run: Callable[..., Run], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def failing_open(*_args: Any, **_kwargs: Any) -> Any:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(builtins, "open", failing_open)
+    result = run(["-p", "80", "-o", "report.txt", "127.0.0.1"])
+    assert result.code == 1
+    assert "could not write report" in result.err
+    assert "Permission denied" in result.err
+
+
+def test_single_label_hostname_rejected_by_cli(
+    run: Callable[..., Run], fake_dns: Callable[..., Any]
+) -> None:
+    dns = fake_dns({"printer": ["10.0.0.5"]})
+    result = run(["-p", "80", "printer"], dns=dns)
+    assert result.code == 2
+    assert "single-label" in result.err
+    assert dns.calls == []
+
+
+def test_duplicate_targets_scanned_once_via_cli(
+    run: Callable[..., Run], fake_dns: Callable[..., Any], fake_network: Callable[..., Any]
+) -> None:
+    dns = fake_dns({"host.example": ["10.0.0.5"]})
+    net = fake_network()
+    result = run(["-p", "80", "Host.Example", "host.example.", "HOST.EXAMPLE"], dns=dns, net=net)
+    assert result.code == 0
+    assert dns.hosts == ["host.example"]
+    assert net.endpoints == [("10.0.0.5", 80)]
+
+
+def test_port_cap_enforced_by_cli(
+    run: Callable[..., Run], fake_network: Callable[..., Any]
+) -> None:
+    net = fake_network()
+    result = run(["-p", "1-1025", "127.0.0.1"], net=net)
+    assert result.code == 2
+    assert "1024" in result.err
+    assert net.connects == []
+
+
+def test_argv_defaults_to_sys_argv(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["netsentinel", "--version"])
+    assert cli.main() == 0
+    assert capsys.readouterr().out.strip() == f"netsentinel {__version__}"
+
+
+def test_main_never_raises_system_exit(run: Callable[..., Run]) -> None:
+    for argv in (["--help"], ["--version"], [], ["-p"]):
+        assert isinstance(run(argv).code, int)
+
+
+def test_build_parser_has_no_side_effects(capsys: pytest.CaptureFixture[str]) -> None:
+    parser = cli.build_parser()
+    assert parser.prog == "netsentinel"
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""

@@ -17,3 +17,6 @@ Thumbs.db
 reports/*.txt
 reports/*.csv
 reports/*.json
+# Local AI agent configurations
+.agents/
+.claude/

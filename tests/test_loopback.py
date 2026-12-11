@@ -1,0 +1,161 @@
+"""Integration tests against real sockets on the loopback interface only.
+
+Every socket in this module binds to 127.0.0.1 or ::1, and every connection
+goes to one of those addresses. Nothing contacts a LAN or public address
+(the autouse guard in conftest.py would fail the test if anything tried).
+
+Windows note, recorded by ``test_closed_port_with_default_timeout``: Windows
+retries the SYN after a reset, so refusing a closed loopback port takes about
+2 seconds. The 3.0 s default leaves room for that, so a closed port is
+reported as ``closed``; a timeout under about 2 s would report ``filtered``.
+"""
+
+import contextlib
+import io
+import json
+import socket
+import time
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from netsentinel import cli
+from netsentinel.config import DEFAULT_TIMEOUT
+from netsentinel.models import ResolvedAddress, ScanStatus
+from netsentinel.resolver import resolve_literal
+from netsentinel.scanner import probe_port
+
+pytestmark = pytest.mark.loopback
+
+LOOPBACKS = {socket.AF_INET: "127.0.0.1", socket.AF_INET6: "::1"}
+
+
+def _ipv6_loopback_available() -> bool:
+    if not socket.has_ipv6:
+        return False
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+            sock.bind(("::1", 0))
+    except OSError:
+        return False
+    return True
+
+
+FAMILIES = [socket.AF_INET, socket.AF_INET6]
+FAMILY_IDS = ["ipv4", "ipv6"]
+
+
+def _require(family: int) -> None:
+    if family == socket.AF_INET6 and not _ipv6_loopback_available():
+        pytest.skip("IPv6 loopback (::1) is not available")
+
+
+def _bound_socket(family: int, *, listen: bool) -> socket.socket:
+    """Bind to the loopback address of ``family``; listening only if asked.
+
+    A bound but non-listening socket reserves a port nobody else can take,
+    which makes it a reliable closed port.
+    """
+    _require(family)
+    host = LOOPBACKS[family]
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.bind((host, 0))
+        if listen:
+            sock.listen(8)
+    except BaseException:
+        sock.close()
+        raise
+    assert sock.getsockname()[0] == host  # never anything but loopback
+    return sock
+
+
+@contextlib.contextmanager
+def _port(family: int, *, listen: bool) -> Iterator[int]:
+    sock = _bound_socket(family, listen=listen)
+    try:
+        yield sock.getsockname()[1]
+    finally:
+        sock.close()
+
+
+def _address(family: int) -> ResolvedAddress:
+    import ipaddress
+
+    return resolve_literal(ipaddress.ip_address(LOOPBACKS[family]))
+
+
+P = pytest.mark.parametrize("family", FAMILIES, ids=FAMILY_IDS)
+
+
+@P
+def test_open_port(family: int) -> None:
+    with _port(family, listen=True) as port:
+        result = probe_port("loopback", _address(family), port, timeout=DEFAULT_TIMEOUT)
+    assert result.status is ScanStatus.OPEN
+    assert result.address == LOOPBACKS[family]
+    assert result.elapsed_ms is not None
+    assert result.elapsed_ms < DEFAULT_TIMEOUT * 1000
+
+
+@P
+def test_closed_port_reported_closed_with_enough_time(family: int) -> None:
+    with _port(family, listen=False) as port:
+        result = probe_port("loopback", _address(family), port, timeout=5.0)
+    assert result.status is ScanStatus.CLOSED
+    assert result.error is None
+
+
+@P
+def test_closed_port_with_default_timeout(family: int) -> None:
+    """The 3.0 s default reports a real closed port as ``closed``.
+
+    On Windows, refusal takes about 2 s (SYN retries); the default must leave
+    enough room for it, on every platform.
+    """
+    assert DEFAULT_TIMEOUT == 3.0
+    with _port(family, listen=False) as port:
+        started = time.perf_counter()
+        result = probe_port("loopback", _address(family), port, timeout=DEFAULT_TIMEOUT)
+        elapsed = time.perf_counter() - started
+    assert elapsed < DEFAULT_TIMEOUT + 1.0
+    assert result.status is ScanStatus.CLOSED
+
+
+@P
+def test_short_timeout_never_reports_open(family: int) -> None:
+    with _port(family, listen=False) as port:
+        result = probe_port("loopback", _address(family), port, timeout=0.05)
+    assert result.status in (ScanStatus.CLOSED, ScanStatus.FILTERED)
+
+
+@P
+def test_cli_end_to_end_over_loopback(
+    family: int, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with _port(family, listen=True) as open_port, _port(family, listen=False) as closed:
+        out, err = io.StringIO(), io.StringIO()
+        code = cli.main(
+            ["-p", f"{open_port},{closed}", "--timeout", "5", "--format", "json",
+             "-o", "loopback.json", LOOPBACKS[family]],
+            stdout=out,
+            stderr=err,
+        )
+    assert code == 0, err.getvalue()
+    data = json.loads((tmp_path / "reports" / "loopback.json").read_text(encoding="utf-8"))
+    statuses = {r["port"]: r["status"] for r in data["results"]}
+    assert statuses == {open_port: "open", closed: "closed"}
+    assert data["interrupted"] is False
+
+
+def test_localhost_with_ipv4_flag_scans_only_127_0_0_1() -> None:
+    with _port(socket.AF_INET, listen=True) as port:
+        out, err = io.StringIO(), io.StringIO()
+        code = cli.main(["-4", "-p", str(port), "localhost"], stdout=out, stderr=err)
+    assert code == 0, err.getvalue()
+    lines = [line for line in out.getvalue().splitlines() if line.startswith("localhost")]
+    assert len(lines) == 1
+    assert "127.0.0.1" in lines[0]
+    assert "open" in lines[0]

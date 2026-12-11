@@ -1,0 +1,350 @@
+"""Command-line interface.
+
+``main`` returns an exit code and never calls ``sys.exit``; only
+``__main__.py`` converts it into a process exit. No input is ever read from
+the console.
+"""
+
+import argparse
+import contextlib
+import logging
+import os
+import socket
+import sys
+import tempfile
+import traceback
+from collections.abc import Sequence
+from pathlib import Path, PureWindowsPath
+from typing import Final, TextIO
+
+from netsentinel import __version__
+from netsentinel.config import DEFAULT_DNS_TIMEOUT, DEFAULT_TIMEOUT, REPORTS_DIR, ScanConfig
+from netsentinel.errors import (
+    NetSentinelError,
+    NoResolvableTargets,
+    ReportError,
+    SafetyViolation,
+    ValidationError,
+)
+from netsentinel.models import ScanSummary
+from netsentinel.reporter import FORMATS, render, sanitize_ascii
+from netsentinel.service import ScanDeps, ScanInterrupted, ScanRequest, run_scan
+from netsentinel.validator import parse_dns_timeout, parse_ports, parse_timeout
+
+EXIT_OK: Final = 0
+EXIT_INTERNAL_ERROR: Final = 1
+EXIT_USAGE: Final = 2
+EXIT_SAFETY_REFUSAL: Final = 3
+EXIT_UNRESOLVED: Final = 4
+EXIT_INTERRUPTED: Final = 130
+
+PROG: Final = "netsentinel"
+
+_DESCRIPTION = (
+    "TCP connect scanner for IPv4 and IPv6. Scans loopback and private addresses; "
+    "public addresses require --allow-public. Only scan systems you are authorized to test."
+)
+_EPILOG = (
+    f"reports (-o) are written inside ./{REPORTS_DIR}. "
+    "exit codes: 0 scan completed, 1 internal error, 2 usage or validation error, "
+    "3 safety refusal, 4 no target could be resolved, 130 interrupted"
+)
+
+_WINDOWS_DEVICE_NAMES: Final = frozenset(
+    {
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    }
+)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the argument parser. Has no side effects."""
+    parser = argparse.ArgumentParser(
+        prog=PROG, description=_DESCRIPTION, epilog=_EPILOG, allow_abbrev=False
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "-p",
+        "--ports",
+        required=True,
+        metavar="PORTS",
+        help="ports to scan, e.g. 80 or 22,80,443 or 1-1024 (at most 1024 ports)",
+    )
+    parser.add_argument(
+        "--timeout",
+        metavar="SEC",
+        default=str(DEFAULT_TIMEOUT),
+        help=f"connect timeout in seconds, 0.05-30 (default {DEFAULT_TIMEOUT:g})",
+    )
+    parser.add_argument(
+        "--dns-timeout",
+        metavar="SEC",
+        default=str(DEFAULT_DNS_TIMEOUT),
+        help=f"DNS lookup deadline in seconds, 0.05-30 (default {DEFAULT_DNS_TIMEOUT:g})",
+    )
+    family = parser.add_mutually_exclusive_group()
+    family.add_argument(
+        "-4", dest="family", action="store_const", const=socket.AF_INET, help="IPv4 only"
+    )
+    family.add_argument(
+        "-6", dest="family", action="store_const", const=socket.AF_INET6, help="IPv6 only"
+    )
+    parser.add_argument(
+        "--allow-public",
+        action="store_true",
+        help="permit scanning public addresses you are authorized to test",
+    )
+    parser.add_argument("--format", choices=FORMATS, default="text", help="report format")
+    parser.add_argument(
+        "-o",
+        "--output",
+        metavar="FILE",
+        help=f"write the report to FILE inside ./{REPORTS_DIR}",
+    )
+    parser.add_argument(
+        "--force", action="store_true", help="overwrite an existing report file"
+    )
+    parser.add_argument(
+        "--show-closed", action="store_true", help="list closed ports in text output"
+    )
+    parser.add_argument(
+        "-v", "--verbose", action="count", default=0, help="show diagnostic details"
+    )
+    parser.add_argument("targets", nargs="+", metavar="TARGET", help="IP address or hostname")
+    return parser
+
+
+class _AsciiFormatter(logging.Formatter):
+    """Emits each record as exactly one ASCII line.
+
+    The whole formatted record is escaped, so CR, LF and other control
+    characters in a message (for example a resolver error text) appear as
+    ``\\n``/``\\r`` escapes and cannot forge additional log lines.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        return sanitize_ascii(super().format(record))
+
+
+def _error(stream: TextIO, message: str) -> None:
+    stream.write(f"{PROG}: error: {sanitize_ascii(message)}\n")
+
+
+def _is_link(path: Path) -> bool:
+    return path.is_symlink() or path.is_junction()
+
+
+# One branch per path-safety rule; kept together so the checks read as one list.
+def resolve_report_path(  # noqa: PLR0912
+    raw: str, *, reports_dir: Path, force: bool
+) -> Path:
+    """Validate ``-o FILE`` and return the absolute path to write.
+
+    The report must end up inside ``reports_dir``. Relative names are taken
+    relative to it. Rejected: empty names, UNC and device paths, Windows
+    device names, alternate data streams, ``..`` components, symlinks or
+    junctions anywhere under the reports directory (or the directory itself),
+    missing parent directories, and existing files unless ``force`` is set.
+
+    Nothing is created here: the reports directory may not exist yet, and is
+    only created by ``_write_report`` once the scan has run. The same checks
+    are repeated there immediately before writing.
+
+    Raises:
+        ValidationError: if the path is not acceptable.
+    """
+    if not raw:
+        raise ValidationError("output file name must not be empty")
+    if "\x00" in raw:
+        raise ValidationError("output file name contains a NUL character")
+    if raw.startswith(("\\\\", "//")) or PureWindowsPath(raw).drive.startswith("\\\\"):
+        raise ValidationError("UNC and device paths are not allowed for reports")
+    windows_path = PureWindowsPath(raw)
+    if windows_path.drive and not windows_path.root:
+        raise ValidationError(f"drive-relative report paths are not allowed: {raw}")
+    if ":" in raw[len(windows_path.drive) :]:
+        raise ValidationError("alternate data streams are not allowed in report names")
+    for part in windows_path.parts[1:] if windows_path.anchor else windows_path.parts:
+        if part == "..":
+            raise ValidationError(f"report path must not contain '..': {raw}")
+        if part.split(".")[0].rstrip(" ").upper() in _WINDOWS_DEVICE_NAMES:
+            raise ValidationError(f"report path uses a reserved device name: {raw}")
+
+    root = reports_dir.absolute()
+    if _is_link(root):
+        raise ValidationError(f"reports directory must not be a link: {root}")
+    if root.exists() and not root.is_dir():
+        raise ValidationError(f"reports path is not a directory: {root}")
+
+    candidate = Path(raw)
+    candidate = candidate if candidate.is_absolute() else root / candidate
+    if not candidate.is_relative_to(root) or candidate == root:
+        raise ValidationError(f"reports may only be written inside {root}")
+    if not root.exists():
+        # Not created yet: only a file directly inside it can be written.
+        if candidate.parent != root:
+            raise ValidationError(f"output directory does not exist: {candidate.parent}")
+        return candidate
+
+    # No component below the reports directory may be a symlink or junction,
+    # whether or not it points back inside.
+    current = root
+    for part in candidate.relative_to(root).parts:
+        current = current / part
+        if _is_link(current):
+            raise ValidationError(f"report path must not pass through a link: {current}")
+
+    # Belt and braces: the fully resolved path must still be inside.
+    real_root = root.resolve(strict=True)
+    if not candidate.resolve(strict=False).is_relative_to(real_root):
+        raise ValidationError(f"reports may only be written inside {root}")
+    if not candidate.parent.is_dir():
+        raise ValidationError(f"output directory does not exist: {candidate.parent}")
+    if candidate.exists():
+        if not candidate.is_file():
+            raise ValidationError(f"output path is not a regular file: {candidate}")
+        if not force:
+            raise ValidationError(f"report {candidate} already exists; use --force to overwrite")
+    return candidate
+
+
+def _write_report(raw: str, text: str, *, reports_dir: Path, force: bool) -> Path:
+    """Create the reports directory if needed, re-check the path, then write.
+
+    The containment, link and junction checks of ``resolve_report_path`` run
+    again here, immediately before the file is opened, so changes made while
+    the scan was running are caught. A change in the short interval between
+    this check and the open itself is not detected: that would need
+    handle-relative file APIs, which the standard library does not offer on
+    Windows. The final file is never followed if it is a link: without
+    ``force`` it is created exclusively, with ``force`` it is replaced
+    atomically from a temporary file in the same directory.
+
+    Raises:
+        ReportError: if the directory cannot be created, the path no longer
+            passes the checks, or writing fails.
+    """
+    root = reports_dir.absolute()
+    try:
+        root.mkdir()  # one level only; never creates parents
+    except FileExistsError:
+        pass  # whatever is there is checked below
+    except OSError as exc:
+        reason = exc.strerror or exc
+        raise ReportError(f"could not create reports directory {root}: {reason}") from exc
+    try:
+        path = resolve_report_path(raw, reports_dir=reports_dir, force=force)
+    except ValidationError as exc:
+        raise ReportError(f"report not written: {exc}") from exc
+    try:
+        if not force:
+            with open(path, "x", encoding="utf-8", newline="\n") as handle:
+                handle.write(text)
+            return path
+        fd, temp_name = tempfile.mkstemp(prefix=".netsentinel-", suffix=".tmp", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(text)
+            os.replace(temp_name, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temp_name)
+            raise
+    except FileExistsError as exc:
+        raise ReportError(f"report {path} already exists; use --force to overwrite") from exc
+    except OSError as exc:
+        raise ReportError(f"could not write report to {path}: {exc.strerror or exc}") from exc
+    return path
+
+
+def _emit(
+    summary: ScanSummary,
+    args: argparse.Namespace,
+    out: TextIO,
+    err: TextIO,
+) -> None:
+    report = render(summary, args.format, show_closed=args.show_closed)
+    if args.output is None:
+        out.write(report)
+        return
+    path = _write_report(args.output, report, reports_dir=Path(REPORTS_DIR), force=args.force)
+    err.write(f"{PROG}: report written to {sanitize_ascii(str(path))}\n")
+
+
+# Maps each error class to its documented exit code in one place.
+def main(  # noqa: PLR0911, PLR0912
+    argv: Sequence[str] | None = None,
+    *,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+    deps: ScanDeps | None = None,
+) -> int:
+    """Run the command line and return the process exit code."""
+    out = stdout if stdout is not None else sys.stdout
+    err = stderr if stderr is not None else sys.stderr
+
+    parser = build_parser()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            args = parser.parse_args(argv)
+    except SystemExit as exc:  # argparse exits for --help, --version and usage errors
+        return exc.code if isinstance(exc.code, int) else EXIT_USAGE
+
+    logger = logging.getLogger("netsentinel")
+    handler: logging.Handler | None = None
+    previous_level = logger.level
+    if args.verbose:
+        handler = logging.StreamHandler(err)
+        handler.setFormatter(_AsciiFormatter(f"{PROG}: %(levelname)s: %(message)s"))
+        logger.addHandler(handler)
+        logger.setLevel(logging.DEBUG)
+
+    try:
+        if args.output is not None:
+            # Fail before scanning; nothing is created until the report is written.
+            resolve_report_path(args.output, reports_dir=Path(REPORTS_DIR), force=args.force)
+        ports = parse_ports(args.ports)
+        config = ScanConfig(
+            timeout=parse_timeout(args.timeout),
+            dns_timeout=parse_dns_timeout(args.dns_timeout),
+            allow_public=args.allow_public,
+            family=args.family,
+        )
+        try:
+            summary = run_scan(ScanRequest(tuple(args.targets), ports, config), deps)
+        except ScanInterrupted as interrupted:
+            err.write(f"{PROG}: interrupted; reporting partial results\n")
+            try:
+                _emit(interrupted.summary, args, out, err)
+            except NetSentinelError as exc:
+                _error(err, str(exc))
+            return EXIT_INTERRUPTED
+        _emit(summary, args, out, err)
+        return EXIT_OK
+    except ValidationError as exc:
+        _error(err, str(exc))
+        return EXIT_USAGE
+    except SafetyViolation as exc:
+        _error(err, str(exc))
+        return EXIT_SAFETY_REFUSAL
+    except NoResolvableTargets as exc:
+        _error(err, str(exc))
+        return EXIT_UNRESOLVED
+    except NetSentinelError as exc:
+        _error(err, str(exc))
+        return EXIT_INTERNAL_ERROR
+    except KeyboardInterrupt:
+        err.write(f"{PROG}: interrupted\n")
+        return EXIT_INTERRUPTED
+    except Exception as exc:  # noqa: BLE001 - last-resort guard for the CLI boundary
+        _error(err, f"internal error: {type(exc).__name__}: {exc}")
+        if args.verbose:
+            for line in traceback.format_exc().splitlines():
+                err.write(sanitize_ascii(line) + "\n")
+        return EXIT_INTERNAL_ERROR
+    finally:
+        if handler is not None:
+            logger.removeHandler(handler)
+            logger.setLevel(previous_level)

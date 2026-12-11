@@ -1,0 +1,14 @@
+# Normalize line endings: LF in the repository, native on checkout.
+* text=auto
+
+*.py text diff=python
+*.toml text
+*.md text
+*.txt text
+*.cfg text
+*.json text
+
+# Windows scripts keep CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
