@@ -2,13 +2,6 @@
 
 A Python TCP network scanner built for learning cybersecurity fundamentals.
 
-## Project Goals
-
-- Learn socket programming
-- Understand TCP/IP networking
-- Practice secure coding
-- Build a professional GitHub portfolio
-
 ## Status
 
 🚧 Project setup completed.
