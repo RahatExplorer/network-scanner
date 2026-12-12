@@ -5,7 +5,7 @@ import logging
 import socket
 import sys
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
@@ -962,3 +962,528 @@ def test_build_parser_has_no_side_effects(capsys: pytest.CaptureFixture[str]) ->
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == ""
+
+
+@pytest.mark.parametrize("flag", [[], ["-4"], ["-6"]])
+def test_scoped_ipv4_mapped_dns_answer_exits_3(
+    run: Callable[..., Run],
+    fake_dns: Callable[..., Any],
+    fake_network: Callable[..., Any],
+    flag: list[str],
+) -> None:
+    raw = [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:10.0.0.9", 0, 0, 2))]
+    dns, net = fake_dns({"mapped.test": raw}, raw=True), fake_network()
+    result = run(["-p", "80", *flag, "mapped.test"], dns=dns, net=net)
+    assert result.code == 3
+    assert "zone" in result.err
+    assert net.connects == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "report.txt.",
+        "report.txt ",
+        "report.txt. .",
+        "report.",
+        "sub./report.txt",
+        "sub /report.txt",
+        "sub\\. \\report.txt",
+        "...",
+    ],
+)
+def test_report_path_components_ending_in_space_or_dot_rejected(
+    run: Callable[..., Run], fake_network: Callable[..., Any], work_dir: Path, path: str
+) -> None:
+    (work_dir / "reports").mkdir()
+    (work_dir / "reports" / "sub").mkdir()
+    net = fake_network()
+    result = run(["-p", "80", "-o", path, "127.0.0.1"], net=net)
+    assert result.code == 2
+    assert "must not end with a space or a dot" in result.err
+    assert net.connects == []
+    assert sorted(p.name for p in (work_dir / "reports").rglob("*")) == ["sub"]
+
+
+@pytest.mark.parametrize("path", ["report.txt", ".hidden.txt", "sub/r.v2.json", "a b.txt"])
+def test_ordinary_dotted_and_spaced_report_names_still_accepted(
+    run: Callable[..., Run], work_dir: Path, path: str
+) -> None:
+    (work_dir / "reports" / "sub").mkdir(parents=True)
+    result = run(["-p", "80", "-o", path, "127.0.0.1"])
+    assert result.code == 0
+    assert (work_dir / "reports" / path).is_file()
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["-p", "080", "127.0.0.1"], "leading zeros"),
+        (["-p", "80\t", "127.0.0.1"], "invalid character"),
+        (["-p", "80\x1c", "127.0.0.1"], "invalid character"),
+        (["-p", "80", "--timeout", "1_0", "127.0.0.1"], "timeout"),
+        (["-p", "80", "--dns-timeout", "1_5", "127.0.0.1"], "dns timeout"),
+    ],
+)
+def test_stricter_input_rules_exit_2_without_network(
+    run: Callable[..., Run],
+    fake_dns: Callable[..., Any],
+    fake_network: Callable[..., Any],
+    argv: list[str],
+    message: str,
+) -> None:
+    dns, net = fake_dns(), fake_network()
+    result = run(argv, dns=dns, net=net)
+    assert result.code == 2
+    assert message in result.err
+    assert dns.calls == []
+    assert net.connects == []
+
+
+def test_only_target_over_dns_entry_ceiling_exits_4(
+    monkeypatch: pytest.MonkeyPatch,
+    run: Callable[..., Run],
+    fake_dns: Callable[..., Any],
+    fake_network: Callable[..., Any],
+) -> None:
+    from netsentinel import resolver
+
+    monkeypatch.setattr(resolver, "MAX_DNS_ENTRIES", 2)
+    dns = fake_dns({"many.test": ["10.0.0.1", "10.0.0.2", "10.0.0.3"]})
+    net = fake_network()
+    result = run(["-p", "80", "many.test"], dns=dns, net=net)
+    assert result.code == 4
+    assert net.connects == []
+
+
+# --- Phase 2 audit: report path characters, separators and OS errors -------
+
+
+_BAD_REPORT_NAMES = [
+    "rep\x01ort.txt",
+    "report\x1f.txt",
+    "report\x7f.txt",
+    "rep\nort.txt",
+    "rep\tort.txt",
+    "report\x85.txt",
+    "rep\u200bort.txt",  # zero-width space
+    "rep\u202eort.txt",  # right-to-left override
+    "a<b.txt",
+    "a>b.txt",
+    'a"b.txt',
+    "a|b.txt",
+    "a?b.txt",
+    "a*b.txt",
+    "sub/a?b.txt",
+    "sub\\a*b.txt",
+    "bad\x01dir/report.txt",
+    "bad|dir/report.txt",
+]
+_DIRECTORY_LIKE_NAMES = ["sub/", "sub\\", "sub/.", "sub\\.", ".", "./", "sub//", "sub/./"]
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("path", _BAD_REPORT_NAMES)
+def test_control_and_windows_illegal_characters_rejected(
+    run: Callable[..., Run],
+    fake_network: Callable[..., Any],
+    work_dir: Path,
+    path: str,
+    force: bool,
+) -> None:
+    (work_dir / "reports" / "sub").mkdir(parents=True)
+    net = fake_network()
+    result = run(["-p", "80", "-o", path, *(["--force"] if force else []), "127.0.0.1"], net=net)
+    assert result.code == 2
+    assert "character" in result.err
+    assert net.connects == []
+    assert sorted(p.name for p in (work_dir / "reports").rglob("*")) == ["sub"]
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("path", _DIRECTORY_LIKE_NAMES)
+def test_paths_naming_a_directory_rejected(
+    run: Callable[..., Run],
+    fake_network: Callable[..., Any],
+    work_dir: Path,
+    path: str,
+    force: bool,
+) -> None:
+    (work_dir / "reports" / "sub").mkdir(parents=True)
+    net = fake_network()
+    result = run(["-p", "80", "-o", path, *(["--force"] if force else []), "127.0.0.1"], net=net)
+    assert result.code == 2
+    assert result.err.startswith("netsentinel: error: ")
+    assert net.connects == []
+    assert sorted(p.name for p in (work_dir / "reports").rglob("*")) == ["sub"]
+
+
+def test_trailing_separator_no_longer_writes_a_file_named_like_the_directory(
+    run: Callable[..., Run], work_dir: Path
+) -> None:
+    (work_dir / "reports").mkdir()
+    result = run(["-p", "80", "-o", "sub/", "127.0.0.1"])
+    assert result.code == 2
+    assert "not a directory" in result.err
+    assert not (work_dir / "reports" / "sub").exists()
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_absolute_path_with_bad_name_below_reports_rejected(
+    run: Callable[..., Run], fake_network: Callable[..., Any], work_dir: Path, force: bool
+) -> None:
+    (work_dir / "reports").mkdir()
+    net = fake_network()
+    for name in ["a?b.txt", "report.txt.", "con.txt", "rep\x01ort.txt"]:
+        path = str(work_dir / "reports" / name)
+        argv = ["-p", "80", "-o", path, *(["--force"] if force else []), "127.0.0.1"]
+        assert run(argv, net=net).code == 2, name
+    for path in [str(work_dir / "reports") + "\\", str(work_dir / "reports" / "sub") + "\\."]:
+        assert run(["-p", "80", "-o", path, "127.0.0.1"], net=net).code == 2, path
+    assert net.connects == []
+
+
+@pytest.mark.parametrize("ancestor", ["con.backup", "aux.data", "nul.d", "COM1.x"])
+def test_absolute_path_under_device_like_ancestor_accepted(
+    monkeypatch: pytest.MonkeyPatch, run: Callable[..., Run], work_dir: Path, ancestor: str
+) -> None:
+    """The name rules apply below the reports directory, not to its parents."""
+    project = work_dir / ancestor
+    try:
+        (project / "reports").mkdir(parents=True)
+    except OSError as exc:  # pragma: no cover - depends on the Windows version
+        pytest.skip(f"cannot create a directory named {ancestor!r} here: {exc}")
+    monkeypatch.chdir(project)
+    target = project / "reports" / "scan.txt"
+    result = run(["-p", "80", "-o", str(target), "127.0.0.1"])
+    assert result.code == 0, result.err
+    assert target.is_file()
+    # Relative paths through such a name inside reports are still refused.
+    (project / "reports" / "aux.d").mkdir()
+    assert run(["-p", "80", "-o", "aux.d/x.txt", "127.0.0.1"]).code == 2
+
+
+def _raise_os_error(*_args: Any, **_kwargs: Any) -> Any:
+    raise PermissionError(13, "Access is denied")
+
+
+@pytest.mark.parametrize("patched", ["resolve", "is_dir", "exists", "link-check"])
+def test_filesystem_error_while_checking_report_path_exits_2(
+    monkeypatch: pytest.MonkeyPatch,
+    run: Callable[..., Run],
+    fake_network: Callable[..., Any],
+    work_dir: Path,
+    patched: str,
+) -> None:
+    (work_dir / "reports").mkdir()
+    if patched == "link-check":
+        monkeypatch.setattr(cli, "_is_link", _raise_os_error)
+    else:
+        monkeypatch.setattr(cli.Path, patched, _raise_os_error)
+    net = fake_network()
+    result = run(["-p", "80", "-o", "scan.txt", "127.0.0.1"], net=net)
+    assert result.code == 2
+    assert "could not check report path" in result.err
+    assert "Access is denied" in result.err
+    assert "Traceback" not in result.err
+    assert net.connects == []
+
+
+def test_filesystem_error_while_rechecking_before_write_exits_1(
+    monkeypatch: pytest.MonkeyPatch,
+    run: Callable[..., Run],
+    fake_network: Callable[..., Any],
+    work_dir: Path,
+) -> None:
+    """At write time a failed re-check is a report error, as before."""
+    (work_dir / "reports").mkdir()
+    real_write = cli._write_report
+
+    def write_with_failing_check(*args: Any, **kwargs: Any) -> Path:
+        monkeypatch.setattr(cli, "_is_link", _raise_os_error)
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "_write_report", write_with_failing_check)
+    result = run(["-p", "80", "-o", "scan.txt", "127.0.0.1"], net=fake_network())
+    assert result.code == 1
+    assert "report not written: could not check report path" in result.err
+    assert not (work_dir / "reports" / "scan.txt").exists()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["-p", "80", "--timeout", "\t2", "127.0.0.1"],
+        ["-p", "80", "--timeout", "2\n", "127.0.0.1"],
+        ["-p", "80", "--timeout", "2\xa0", "127.0.0.1"],
+        ["-p", "80", "--timeout", "1e1", "127.0.0.1"],
+        ["-p", "80", "--timeout", "+2", "127.0.0.1"],
+        ["-p", "80", "--dns-timeout", "\x1c5", "127.0.0.1"],
+        ["-p", "80", "--dns-timeout", "5e0", "127.0.0.1"],
+    ],
+)
+def test_timeout_syntax_errors_exit_2_without_network(
+    run: Callable[..., Run],
+    fake_dns: Callable[..., Any],
+    fake_network: Callable[..., Any],
+    argv: list[str],
+) -> None:
+    dns, net = fake_dns(), fake_network()
+    result = run(argv, dns=dns, net=net)
+    assert result.code == 2
+    assert "number of seconds" in result.err
+    assert dns.calls == []
+    assert net.connects == []
+
+
+@pytest.mark.parametrize("flag", [[], ["-4"], ["-6"]])
+@pytest.mark.parametrize("address", ["fd00::1%eth0", "::ffff:10.0.0.1%eth0", "::1%lo"])
+def test_string_zone_in_dns_answer_exits_3(
+    run: Callable[..., Run],
+    fake_dns: Callable[..., Any],
+    fake_network: Callable[..., Any],
+    flag: list[str],
+    address: str,
+) -> None:
+    raw = [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0)),
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (address, 0, 0, 0)),
+    ]
+    dns, net = fake_dns({"zoned.test": raw}, raw=True), fake_network()
+    result = run(["-p", "80", *flag, "zoned.test"], dns=dns, net=net)
+    assert result.code == 3
+    assert "zone" in result.err
+    assert net.connects == []
+
+
+# --- Phase 2 round 2: device names, drive paths, ":" and cwd errors ---------
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "COM\u00b9",
+        "COM\u00b2.txt",
+        "com\u00b3.json",
+        "LPT\u00b9",
+        "lpt\u00b2.txt",
+        "LPT\u00b3 .log",
+        "sub/COM\u00b9.txt",
+        "sub/lpt\u00b3",
+    ],
+)
+def test_superscript_com_and_lpt_device_names_rejected(
+    run: Callable[..., Run],
+    fake_network: Callable[..., Any],
+    work_dir: Path,
+    path: str,
+    force: bool,
+) -> None:
+    (work_dir / "reports" / "sub").mkdir(parents=True)
+    net = fake_network()
+    result = run(["-p", "80", "-o", path, *(["--force"] if force else []), "127.0.0.1"], net=net)
+    assert result.code == 2
+    assert "reserved device name" in result.err
+    assert net.connects == []
+    assert sorted(p.name for p in (work_dir / "reports").rglob("*")) == ["sub"]
+
+
+@pytest.mark.parametrize(
+    "name", ["COM\u00b9", "COM\u00b2", "COM\u00b3", "LPT\u00b9", "LPT\u00b2", "LPT\u00b3"]
+)
+def test_superscript_device_names_are_in_the_reserved_set(name: str) -> None:
+    assert name in cli._WINDOWS_DEVICE_NAMES
+
+
+@pytest.mark.parametrize(
+    "name", ["COM\u00b9x.txt", "COMPORT\u00b9.txt", "LPT\u00b9\u00b9.txt", "COM4\u00b9.txt"]
+)
+def test_names_merely_containing_superscripts_still_accepted(
+    run: Callable[..., Run], work_dir: Path, name: str
+) -> None:
+    (work_dir / "reports").mkdir()
+    assert run(["-p", "80", "-o", name, "127.0.0.1"]).code == 0
+    assert (work_dir / "reports" / name).is_file()
+
+
+@pytest.mark.parametrize(
+    "raw", ["C:/reports/r.txt", "C:\\reports\\r.txt", "c:r.txt", "C:", "Z:/x", "c:/"]
+)
+def test_windows_drive_paths_rejected_on_posix(raw: str) -> None:
+    with pytest.raises(cli.ValidationError):
+        cli._check_report_text(raw, windows=False)
+
+
+@pytest.mark.parametrize("raw", ["C:/reports/r.txt", "C:\\reports\\r.txt", "D:\\a\\b.json"])
+def test_absolute_windows_drive_paths_pass_the_text_check_on_windows(raw: str) -> None:
+    cli._check_report_text(raw, windows=True)  # containment is checked later
+
+
+@pytest.mark.parametrize("raw", ["c:r.txt", "C:"])
+def test_drive_relative_paths_rejected_on_windows(raw: str) -> None:
+    with pytest.raises(cli.ValidationError, match="drive-relative"):
+        cli._check_report_text(raw, windows=True)
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_colon_in_an_ancestor_directory_is_not_judged_by_the_text_check(windows: bool) -> None:
+    """A POSIX parent directory may contain ":"; only names below reports may not."""
+    cli._check_report_text("/home/user/my:project/reports/scan.txt", windows=windows)
+
+
+@pytest.mark.parametrize("part", ["scan.txt:stream", "a:b", ":x", "x:", "sub:dir"])
+def test_colon_in_a_name_below_reports_rejected(part: str) -> None:
+    with pytest.raises(cli.ValidationError, match="alternate data streams"):
+        cli._check_report_name(part, part)
+
+
+@pytest.mark.parametrize("path", ["report.txt:hidden", "sub/a:b.txt", "sub\\x:$DATA"])
+def test_alternate_data_streams_still_rejected_end_to_end(
+    run: Callable[..., Run], fake_network: Callable[..., Any], work_dir: Path, path: str
+) -> None:
+    (work_dir / "reports" / "sub").mkdir(parents=True)
+    net = fake_network()
+    result = run(["-p", "80", "-o", path, "127.0.0.1"], net=net)
+    assert result.code == 2
+    assert net.connects == []
+
+
+def test_absolute_path_with_stream_below_reports_rejected(
+    run: Callable[..., Run], fake_network: Callable[..., Any], work_dir: Path
+) -> None:
+    (work_dir / "reports").mkdir()
+    net = fake_network()
+    path = str(work_dir / "reports" / "scan.txt") + ":hidden"
+    result = run(["-p", "80", "-o", path, "127.0.0.1"], net=net)
+    assert result.code == 2
+    assert "alternate data streams" in result.err
+    assert net.connects == []
+
+
+def _missing_cwd(*_args: Any, **_kwargs: Any) -> Any:
+    raise FileNotFoundError(2, "The current directory no longer exists")
+
+
+def test_working_directory_error_while_checking_report_path_exits_2(
+    monkeypatch: pytest.MonkeyPatch, run: Callable[..., Run], fake_network: Callable[..., Any]
+) -> None:
+    monkeypatch.setattr(cli.Path, "absolute", _missing_cwd)
+    net = fake_network()
+    result = run(["-p", "80", "-o", "scan.txt", "127.0.0.1"], net=net)
+    assert result.code == 2
+    assert "could not check report path" in result.err
+    assert "no longer exists" in result.err
+    assert "Traceback" not in result.err
+    assert net.connects == []
+
+
+def test_working_directory_error_while_writing_report_exits_1(
+    monkeypatch: pytest.MonkeyPatch,
+    run: Callable[..., Run],
+    fake_network: Callable[..., Any],
+    work_dir: Path,
+) -> None:
+    real_write = cli._write_report
+
+    def write_after_cwd_vanished(*args: Any, **kwargs: Any) -> Path:
+        monkeypatch.setattr(cli.Path, "absolute", _missing_cwd)
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "_write_report", write_after_cwd_vanished)
+    result = run(["-p", "80", "-o", "scan.txt", "127.0.0.1"], net=fake_network())
+    assert result.code == 1
+    assert "could not create reports directory reports" in result.err
+    assert "no longer exists" in result.err
+    assert "Traceback" not in result.err
+    assert not (work_dir / "reports").exists()
+
+
+# --- Final audit: POSIX segments that start with a backslash or a drive -----
+
+
+class _PosixPathOnWindows(PurePosixPath):
+    """Stands in for ``pathlib.Path`` so POSIX splitting can be run anywhere.
+
+    Only the pure operations the name checks need are available; anything
+    that would touch the filesystem raises AttributeError.
+    """
+
+    def absolute(self) -> PurePosixPath:
+        return PurePosixPath("/work") / self
+
+
+def _simulate_posix(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_check_text = cli._check_report_text
+
+    def posix_check_text(raw: str) -> None:
+        real_check_text(raw, windows=False)
+
+    monkeypatch.setattr(cli, "Path", _PosixPathOnWindows)
+    monkeypatch.setattr(cli, "_check_report_text", posix_check_text)
+
+
+_BACKSLASH_SEGMENT_CASES = [
+    ("bad|dir/\\report.txt", "not allowed in file names"),
+    ("CON/\\report.txt", "reserved device name"),
+    ("a:b/\\report.txt", "Windows drive paths are not valid on this system"),
+    ("sub/a:b/\\report.txt", "alternate data streams"),
+    ("ok/\\report.txt", "must be plain names"),
+    ("ok/\\\\server\\CON\\report.txt", "must be plain names"),
+]
+
+
+@pytest.mark.parametrize(("path", "message"), _BACKSLASH_SEGMENT_CASES)
+def test_posix_backslash_segment_cannot_hide_an_earlier_component(
+    monkeypatch: pytest.MonkeyPatch,
+    run: Callable[..., Run],
+    fake_network: Callable[..., Any],
+    path: str,
+    message: str,
+) -> None:
+    _simulate_posix(monkeypatch)
+    net = fake_network()
+    result = run(["-p", "80", "-o", path, "--force", "127.0.0.1"], net=net)
+    assert result.code == 2
+    assert message in result.err
+    assert "Traceback" not in result.err
+    assert net.connects == []
+
+
+@pytest.mark.parametrize(
+    ("segments", "message"),
+    [
+        (("bad|dir", "\\report.txt"), "not allowed in file names"),
+        (("CON", "\\report.txt"), "reserved device name"),
+        (("a:b", "\\report.txt"), "alternate data streams"),
+        (("ok", "\\report.txt"), "must be plain names"),
+        (("ok", "C:\\report.txt"), "alternate data streams"),
+        (("ok", "\\\\server\\share\\report.txt"), "must be plain names"),
+    ],
+)
+def test_each_segment_is_checked_on_its_own(segments: tuple[str, ...], message: str) -> None:
+    with pytest.raises(cli.ValidationError, match=message):
+        cli._check_report_names(segments, "/".join(segments))
+
+
+@pytest.mark.parametrize(
+    "segments", [("report.txt",), ("good", "report.txt"), ("a", "b", "scan.json")]
+)
+def test_plain_segments_still_accepted(segments: tuple[str, ...]) -> None:
+    cli._check_report_names(segments, "/".join(segments))
+
+
+def test_valid_posix_path_reaches_the_disk_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    _simulate_posix(monkeypatch)
+    seen: list[tuple[Any, Any]] = []
+
+    def record(root: Any, candidate: Any, *, force: bool) -> Any:
+        seen.append((root, candidate))
+        return candidate
+
+    monkeypatch.setattr(cli, "_check_report_on_disk", record)
+    result = cli.resolve_report_path(
+        "good/report.txt", reports_dir=cli.Path("reports"), force=False
+    )
+    assert result == PurePosixPath("/work/reports/good/report.txt")
+    assert seen == [(PurePosixPath("/work/reports"), result)]

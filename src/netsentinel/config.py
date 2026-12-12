@@ -41,6 +41,12 @@ REPORTS_DIR: Final = "reports"
 # cancelled, so this caps how many abandoned lookup threads can accumulate.
 MAX_CONCURRENT_DNS_LOOKUPS: Final = 8
 
+# Upper bound on getaddrinfo entries examined for one hostname. Real answers
+# are far smaller; a target with more entries is treated as unresolved rather
+# than partly checked. This bounds NetSentinel's own processing only: the
+# entries have already been allocated by getaddrinfo when the check runs.
+MAX_DNS_ENTRIES: Final = 4096
+
 SUPPORTED_FAMILIES: Final = (socket.AF_INET, socket.AF_INET6)
 
 

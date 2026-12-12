@@ -55,6 +55,8 @@ _WINDOWS_DEVICE_NAMES: Final = frozenset(
         "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$",
         "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
         "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        # Windows also reserves COM and LPT with a superscript 1, 2 or 3.
+        "COM\u00b9", "COM\u00b2", "COM\u00b3", "LPT\u00b9", "LPT\u00b2", "LPT\u00b3",
     }
 )
 
@@ -136,24 +138,16 @@ def _is_link(path: Path) -> bool:
     return path.is_symlink() or path.is_junction()
 
 
-# One branch per path-safety rule; kept together so the checks read as one list.
-def resolve_report_path(  # noqa: PLR0912
-    raw: str, *, reports_dir: Path, force: bool
-) -> Path:
-    """Validate ``-o FILE`` and return the absolute path to write.
+# Characters Windows does not allow in file names (besides ``:``, ``/``, ``\\``
+# and control characters, which are checked separately).
+_WINDOWS_ILLEGAL_CHARS: Final = frozenset('<>"|?*')
 
-    The report must end up inside ``reports_dir``. Relative names are taken
-    relative to it. Rejected: empty names, UNC and device paths, Windows
-    device names, alternate data streams, ``..`` components, symlinks or
-    junctions anywhere under the reports directory (or the directory itself),
-    missing parent directories, and existing files unless ``force`` is set.
 
-    Nothing is created here: the reports directory may not exist yet, and is
-    only created by ``_write_report`` once the scan has run. The same checks
-    are repeated there immediately before writing.
+def _check_report_text(raw: str, *, windows: bool = os.name == "nt") -> None:
+    """Checks on the raw ``-o`` text that need no filesystem access.
 
-    Raises:
-        ValidationError: if the path is not acceptable.
+    ``windows`` selects the platform rules; it defaults to the running system
+    and is a parameter only so that both branches can be tested anywhere.
     """
     if not raw:
         raise ValidationError("output file name must not be empty")
@@ -162,26 +156,106 @@ def resolve_report_path(  # noqa: PLR0912
     if raw.startswith(("\\\\", "//")) or PureWindowsPath(raw).drive.startswith("\\\\"):
         raise ValidationError("UNC and device paths are not allowed for reports")
     windows_path = PureWindowsPath(raw)
+    if windows_path.drive and not windows:
+        # On POSIX "C:/x" or "C:\\x" is a relative name; it would create a
+        # directory or file literally called "C:..." inside the reports dir.
+        raise ValidationError(f"Windows drive paths are not valid on this system: {raw}")
     if windows_path.drive and not windows_path.root:
         raise ValidationError(f"drive-relative report paths are not allowed: {raw}")
-    if ":" in raw[len(windows_path.drive) :]:
-        raise ValidationError("alternate data streams are not allowed in report names")
+    # pathlib drops a trailing separator or "." component, so "sub/" or "sub/."
+    # would silently become a file named "sub".
+    if raw.endswith(("/", "\\")) or raw == "." or raw.endswith(("/.", "\\.")):
+        raise ValidationError(f"report path must name a file, not a directory: {raw}")
     for part in windows_path.parts[1:] if windows_path.anchor else windows_path.parts:
         if part == "..":
             raise ValidationError(f"report path must not contain '..': {raw}")
-        if part.split(".")[0].rstrip(" ").upper() in _WINDOWS_DEVICE_NAMES:
-            raise ValidationError(f"report path uses a reserved device name: {raw}")
 
-    root = reports_dir.absolute()
+
+def _check_report_name(part: str, raw: str) -> None:
+    """Checks on one path component below the reports directory."""
+    if ":" in part:
+        # Only names below the reports directory: an ancestor directory may
+        # legitimately contain ":" on POSIX.
+        raise ValidationError("alternate data streams are not allowed in report names")
+    if not all(char.isprintable() for char in part):
+        raise ValidationError(f"report path contains control or non-printable characters: {raw}")
+    if any(char in _WINDOWS_ILLEGAL_CHARS for char in part):
+        raise ValidationError(
+            f'report path contains a character not allowed in file names (< > " | ? *): {raw}'
+        )
+    if part.split(".", maxsplit=1)[0].rstrip(" ").upper() in _WINDOWS_DEVICE_NAMES:
+        raise ValidationError(f"report path uses a reserved device name: {raw}")
+    if part != part.rstrip(" ."):
+        # Windows silently strips trailing dots and spaces, so the name
+        # checked here would not be the name that is written.
+        raise ValidationError(f"report path components must not end with a space or a dot: {raw}")
+
+
+def _check_report_names(segments: tuple[str, ...], raw: str) -> None:
+    """Check every path segment below the reports directory.
+
+    Each segment is re-split with Windows rules on its own, so a backslash
+    separates names on every platform. Splitting segment by segment matters:
+    joining them first would let a later segment that starts with ``\\`` or a
+    drive (possible on POSIX, where both are ordinary name characters) reset
+    the path and drop the earlier segments unchecked.
+    """
+    for segment in segments:
+        windows_segment = PureWindowsPath(segment)
+        for part in windows_segment.parts:
+            _check_report_name(part, raw)
+        if windows_segment.anchor:
+            # A name such as "\report.txt" or "\\server\share" inside a POSIX
+            # path: not a plain file name under Windows rules.
+            raise ValidationError(f"report path components must be plain names: {raw}")
+
+
+def resolve_report_path(raw: str, *, reports_dir: Path, force: bool) -> Path:
+    """Validate ``-o FILE`` and return the absolute path to write.
+
+    The report must end up inside ``reports_dir``. Relative names are taken
+    relative to it. Rejected anywhere in the path: empty names, NUL, UNC and
+    device paths, drive-relative paths, Windows drive paths on POSIX, ``..``
+    components and a trailing separator or ``.`` (a directory, not a file).
+    Rejected in the components below the reports directory: ``:``
+    (alternate data streams), control and non-printable characters,
+    ``< > " | ? *``, Windows device names (including COM/LPT with a
+    superscript digit) and names ending in a space or a dot (Windows strips
+    them). The directories above
+    the reports directory, in an absolute path, are not judged by these name
+    rules: they already exist and are only compared for containment. Also
+    rejected: symlinks or junctions anywhere under the reports directory (or
+    the directory itself), missing parent directories, and existing files
+    unless ``force`` is set. A filesystem error while checking is reported as
+    a validation error.
+
+    Nothing is created here: the reports directory may not exist yet, and is
+    only created by ``_write_report`` once the scan has run. The same checks
+    are repeated there immediately before writing.
+
+    Raises:
+        ValidationError: if the path is not acceptable.
+    """
+    _check_report_text(raw)
+    try:
+        root = reports_dir.absolute()  # reads the working directory
+        candidate = Path(raw)
+        candidate = candidate if candidate.is_absolute() else root / candidate
+        if not candidate.is_relative_to(root) or candidate == root:
+            raise ValidationError(f"reports may only be written inside {root}")
+        _check_report_names(candidate.relative_to(root).parts, raw)
+        return _check_report_on_disk(root, candidate, force=force)
+    except OSError as exc:
+        reason = exc.strerror or exc
+        raise ValidationError(f"could not check report path {raw}: {reason}") from exc
+
+
+def _check_report_on_disk(root: Path, candidate: Path, *, force: bool) -> Path:
+    """Link, containment and existence checks against the filesystem."""
     if _is_link(root):
         raise ValidationError(f"reports directory must not be a link: {root}")
     if root.exists() and not root.is_dir():
         raise ValidationError(f"reports path is not a directory: {root}")
-
-    candidate = Path(raw)
-    candidate = candidate if candidate.is_absolute() else root / candidate
-    if not candidate.is_relative_to(root) or candidate == root:
-        raise ValidationError(f"reports may only be written inside {root}")
     if not root.exists():
         # Not created yet: only a file directly inside it can be written.
         if candidate.parent != root:
@@ -226,14 +300,14 @@ def _write_report(raw: str, text: str, *, reports_dir: Path, force: bool) -> Pat
         ReportError: if the directory cannot be created, the path no longer
             passes the checks, or writing fails.
     """
-    root = reports_dir.absolute()
     try:
+        root = reports_dir.absolute()  # reads the working directory
         root.mkdir()  # one level only; never creates parents
     except FileExistsError:
         pass  # whatever is there is checked below
     except OSError as exc:
         reason = exc.strerror or exc
-        raise ReportError(f"could not create reports directory {root}: {reason}") from exc
+        raise ReportError(f"could not create reports directory {reports_dir}: {reason}") from exc
     try:
         path = resolve_report_path(raw, reports_dir=reports_dir, force=force)
     except ValidationError as exc:

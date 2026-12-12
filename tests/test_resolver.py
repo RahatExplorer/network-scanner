@@ -13,6 +13,7 @@ from netsentinel.errors import (
     ResolutionCapacityError,
     ResolutionError,
     ResolutionTimeout,
+    TargetSpecError,
 )
 from netsentinel.resolver import resolve, resolve_literal
 
@@ -374,3 +375,200 @@ def test_base_exception_from_lookup_is_reraised(fake_dns: Callable[..., Any]) ->
 def test_resolve_literal_rejects_zone() -> None:
     with pytest.raises(ResolutionError):
         resolve_literal(ipaddress.IPv6Address("fe80::1%3"))
+
+
+# --- IPv4-mapped IPv6 answers with a zone identifier -----------------------
+
+
+@pytest.mark.parametrize(
+    ("host_text", "scope", "zone"),
+    [
+        ("::ffff:10.0.0.1", 5, "5"),  # zone given as the sockaddr scope id
+        ("::ffff:10.0.0.1%5", 0, "5"),  # zone given in the address text
+        ("::ffff:10.0.0.1%eth0", 0, "eth0"),
+        ("::ffff:127.0.0.1", 3, "3"),
+    ],
+)
+def test_scoped_ipv4_mapped_answer_keeps_its_zone(
+    fake_dns: Callable[..., Any], host_text: str, scope: int, zone: str
+) -> None:
+    raw = [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (host_text, 0, 0, scope))]
+    dns = fake_dns({"mapped.test": raw}, raw=True)
+    (address,) = resolve("mapped.test", getaddrinfo=dns)
+    assert address.family == socket.AF_INET6
+    assert isinstance(address.ip, ipaddress.IPv6Address)
+    assert address.ip.scope_id == zone
+    assert address.ip.ipv4_mapped is not None
+
+
+def test_unscoped_ipv4_mapped_answer_still_becomes_ipv4(fake_dns: Callable[..., Any]) -> None:
+    raw = [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:10.0.0.1", 0, 0, 0))]
+    dns = fake_dns({"mapped.test": raw}, raw=True)
+    (address,) = resolve("mapped.test", getaddrinfo=dns)
+    assert address.family == socket.AF_INET
+    assert address.ip == ipaddress.IPv4Address("10.0.0.1")
+    assert address.sockaddr == ("10.0.0.1", 0)
+
+
+def test_scoped_and_unscoped_mapped_answers_are_both_kept(
+    fake_dns: Callable[..., Any],
+) -> None:
+    raw = [
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:10.0.0.1", 0, 0, 0)),
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:10.0.0.1", 0, 0, 4)),
+    ]
+    dns = fake_dns({"mapped.test": raw}, raw=True)
+    addresses = resolve("mapped.test", getaddrinfo=dns)
+    assert [a.family for a in addresses] == [socket.AF_INET, socket.AF_INET6]
+
+
+@pytest.mark.parametrize("text", ["::ffff:10.0.0.1%3", "::ffff:127.0.0.1%eth0"])
+def test_resolve_literal_rejects_zone_on_ipv4_mapped(text: str) -> None:
+    with pytest.raises(ResolutionError, match="zone"):
+        resolve_literal(ipaddress.IPv6Address(text))
+
+
+@pytest.mark.parametrize("host", [b"host.test", bytearray(b"host.test"), None, 7])
+def test_resolve_rejects_non_string_hosts_before_any_lookup(
+    fake_dns: Callable[..., Any], host: Any
+) -> None:
+    dns = fake_dns({"host.test": ["10.0.0.5"]})
+    with pytest.raises(TargetSpecError, match="must be a string"):
+        resolve(host, getaddrinfo=dns)
+    assert dns.calls == []
+
+
+# --- ceiling on getaddrinfo entries ------------------------------------------
+
+
+def _private_entries(count: int) -> list[tuple[Any, ...]]:
+    addresses = (f"10.{n // 65536}.{n // 256 % 256}.{n % 256}" for n in range(count))
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0)) for ip in addresses]
+
+
+def test_entry_ceiling_allows_exactly_the_limit(fake_dns: Callable[..., Any]) -> None:
+    entries = _private_entries(resolver.MAX_DNS_ENTRIES)
+    dns = fake_dns({"many.test": entries}, raw=True)
+    assert len(resolve("many.test", getaddrinfo=dns)) == resolver.MAX_DNS_ENTRIES
+
+
+def test_entry_ceiling_refuses_the_whole_lookup(fake_dns: Callable[..., Any]) -> None:
+    entries = _private_entries(resolver.MAX_DNS_ENTRIES + 1)
+    dns = fake_dns({"many.test": entries}, raw=True)
+    with pytest.raises(ResolutionError, match=f"more than {resolver.MAX_DNS_ENTRIES}"):
+        resolve("many.test", getaddrinfo=dns)
+
+
+def test_unsafe_answer_past_the_ceiling_is_not_hidden(
+    monkeypatch: pytest.MonkeyPatch, fake_dns: Callable[..., Any]
+) -> None:
+    """Truncating would return only the safe answers; refusing returns none."""
+    monkeypatch.setattr(resolver, "MAX_DNS_ENTRIES", 3)
+    dns = fake_dns({"tail.test": ["10.0.0.1", "10.0.0.2", "10.0.0.3", "8.8.8.8"]})
+    with pytest.raises(ResolutionError, match="more than 3"):
+        resolve("tail.test", getaddrinfo=dns)
+
+
+def test_malformed_entries_count_towards_the_ceiling(
+    monkeypatch: pytest.MonkeyPatch, fake_dns: Callable[..., Any]
+) -> None:
+    monkeypatch.setattr(resolver, "MAX_DNS_ENTRIES", 3)
+    raw = [("garbage",), ("garbage",), ("garbage",), *_private_entries(1)]
+    dns = fake_dns({"junk.test": raw}, raw=True)
+    with pytest.raises(ResolutionError, match="more than 3"):
+        resolve("junk.test", getaddrinfo=dns)
+
+
+def test_malformed_entries_below_the_ceiling_are_still_skipped(
+    monkeypatch: pytest.MonkeyPatch, fake_dns: Callable[..., Any]
+) -> None:
+    monkeypatch.setattr(resolver, "MAX_DNS_ENTRIES", 3)
+    raw = [("garbage",), (99999, socket.SOCK_STREAM, 0, "", ("x",)), *_private_entries(1)]
+    dns = fake_dns({"junk.test": raw}, raw=True)
+    assert [a.ip_text for a in resolve("junk.test", getaddrinfo=dns)] == ["10.0.0.0"]
+
+
+# --- Phase 2 audit: malformed sockaddr values and duplicate-only answers ----
+
+_V4 = socket.AF_INET
+_V6 = socket.AF_INET6
+_TCP = socket.SOCK_STREAM
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        (_V4, _TCP, 6, "", (167772161, 0)),  # ipaddress would accept the int
+        (_V4, _TCP, 6, "", (b"\n\x00\x00\x01", 0)),  # ...and packed bytes
+        (_V4, _TCP, 6, "", (bytearray(b"\n\x00\x00\x01"), 0)),
+        (_V4, _TCP, 6, "", (ipaddress.IPv4Address("10.0.0.1"), 0)),
+        (_V4, _TCP, 6, "", (None, 0)),
+        (_V6, _TCP, 6, "", (ipaddress.IPv6Address("fd00::1"), 0, 0, 0)),
+        (_V6, _TCP, 6, "", (b"\xfd" + bytes(15), 0, 0, 0)),
+        (_V4, _TCP, 6, "", {0: "10.0.0.1", 1: 0}),  # a mapping, not a tuple
+        (_V4, _TCP, 6, "", ["10.0.0.1", 0]),  # a list, not a tuple
+        (_V4, _TCP, 6, "", ()),
+        (_V4, _TCP, 6, "", "10.0.0.1"),
+        (_V6, _TCP, 6, "", ("fd00::1", 0, True, 0)),  # bool flowinfo
+        (_V6, _TCP, 6, "", ("fd00::1", 0, 0, True)),  # bool scope
+        (_V6, _TCP, 6, "", ("fd00::1", 0, 0, 1.0)),
+        (_V6, _TCP, 6, "", ("fd00::1", 0, "0", 0)),
+        (_V6, _TCP, 6, "", ("fd00::1", 0, 0, None)),
+        ({"family": _V4}, _TCP, 6, "", ("10.0.0.1", 0)),
+        {"a": 1, "b": 2, "c": 3, "d": 4, "e": 5},
+        None,
+        42,
+    ],
+)
+def test_malformed_sockaddr_values_are_skipped(fake_dns: Callable[..., Any], entry: Any) -> None:
+    good = (_V4, _TCP, 6, "", ("10.0.0.9", 0))
+    dns = fake_dns({"odd.test": [entry, good]}, raw=True)
+    assert [a.ip_text for a in resolve("odd.test", getaddrinfo=dns)] == ["10.0.0.9"]
+    only = fake_dns({"odd.test": [entry]}, raw=True)
+    with pytest.raises(ResolutionError, match="no usable addresses"):
+        resolve("odd.test", getaddrinfo=only)
+
+
+def test_exact_int_flowinfo_and_scope_still_accepted(fake_dns: Callable[..., Any]) -> None:
+    raw = [(_V6, _TCP, 6, "", ("fd00::1", 0, 5, 0)), (_V6, _TCP, 6, "", ("fd00::2", 0))]
+    dns = fake_dns({"v6.test": raw}, raw=True)
+    addresses = resolve("v6.test", getaddrinfo=dns)
+    assert [a.sockaddr for a in addresses] == [("fd00::1", 0, 5, 0), ("fd00::2", 0, 0, 0)]
+
+
+def test_address_family_enum_values_are_accepted(fake_dns: Callable[..., Any]) -> None:
+    raw = [(socket.AddressFamily.AF_INET, socket.SocketKind.SOCK_STREAM, 6, "", ("10.0.0.1", 0))]
+    dns = fake_dns({"enum.test": raw}, raw=True)
+    (address,) = resolve("enum.test", getaddrinfo=dns)
+    assert address.family == socket.AF_INET
+
+
+@pytest.mark.parametrize(
+    ("text", "zone"),
+    [("fd00::1%eth0", "eth0"), ("::ffff:10.0.0.1%eth0", "eth0"), ("fe80::1%12", "12")],
+)
+def test_string_zone_in_address_text_is_kept(
+    fake_dns: Callable[..., Any], text: str, zone: str
+) -> None:
+    dns = fake_dns({"zoned.test": [(_V6, _TCP, 6, "", (text, 0, 0, 0))]}, raw=True)
+    (address,) = resolve("zoned.test", getaddrinfo=dns)
+    assert address.family == socket.AF_INET6
+    assert isinstance(address.ip, ipaddress.IPv6Address)
+    assert address.ip.scope_id == zone
+
+
+def test_duplicate_only_answers_over_the_ceiling_are_refused(
+    fake_dns: Callable[..., Any],
+) -> None:
+    entry = (_V4, _TCP, 6, "", ("10.0.0.1", 0))
+    dns = fake_dns({"dup.test": [entry] * (resolver.MAX_DNS_ENTRIES + 1)}, raw=True)
+    with pytest.raises(ResolutionError, match=f"more than {resolver.MAX_DNS_ENTRIES}"):
+        resolve("dup.test", getaddrinfo=dns)
+
+
+def test_duplicate_only_answers_at_the_ceiling_give_one_address(
+    fake_dns: Callable[..., Any],
+) -> None:
+    entry = (_V4, _TCP, 6, "", ("10.0.0.1", 0))
+    dns = fake_dns({"dup.test": [entry] * resolver.MAX_DNS_ENTRIES}, raw=True)
+    assert [a.ip_text for a in resolve("dup.test", getaddrinfo=dns)] == ["10.0.0.1"]

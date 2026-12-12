@@ -83,6 +83,7 @@ _IPV6_TABLE: tuple[tuple[AddressCategory, tuple[ipaddress.IPv6Network, ...]], ..
             "100::/64",  # discard-only
             "fec0::/10",  # deprecated site-local
             "5f00::/16",  # SRv6 SIDs
+            "3ffe::/16",  # former 6bone test range, returned to IANA (RFC 3701)
         ),
     ),
 )

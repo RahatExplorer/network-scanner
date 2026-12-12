@@ -6,8 +6,10 @@ A Python TCP network scanner built for learning cybersecurity fundamentals.
 
 🚧 Project setup completed.
 
-Phase 1 (package foundation) of **NetSentinel** is in progress: the scanner is
-being rebuilt as the `netsentinel` package under `src/`.
+Phase 1 (package foundation) of **NetSentinel** is complete: the scanner has
+been rebuilt as the `netsentinel` package under `src/`. Phase 2 hardening
+(stricter input validation, DNS and IPv6 safety fixes and boundary tests) is
+implemented and under review; it adds no new scanning features.
 
 ## Responsible use
 
@@ -15,7 +17,8 @@ Only scan systems you own or are explicitly authorized to test. By default
 NetSentinel scans only loopback, RFC 1918 private IPv4 and IPv6 unique-local
 addresses. Public addresses require `--allow-public`. Unspecified, multicast,
 broadcast, reserved, link-local, CGNAT and documentation addresses are always
-refused, as is any hostname whose DNS answers mix public and private addresses.
+refused. A hostname whose DNS answers mix public addresses with loopback or
+private ones is always refused, even with `--allow-public`.
 
 ## Requirements
 
@@ -42,22 +45,38 @@ netsentinel [-h] [--version] -p PORTS [--timeout SEC]
 
 - `-p/--ports` is required: `80`, `22,80,443` or `1-1024`. At most 1,024
   ports per run, and at most 1,024 probes (addresses x ports) in total, so a
-  dual-stack `localhost` with `-p 1-1024` needs `-4` or `-6`.
+  dual-stack `localhost` with `-p 1-1024` needs `-4` or `-6`. Only digits,
+  commas, hyphens and spaces are accepted: leading zeros (`080`), tabs and
+  other control characters are rejected.
 - `--timeout` is the per-connection timeout (default 3 s, range 0.05-30 s).
 - `--dns-timeout` bounds hostname resolution (default 5 s, range 0.05-30 s).
+- Both timeouts take plain decimal numbers only, such as `2`, `0.5` or `30`
+  (surrounding spaces are ignored). Signs (`+2`), exponents (`1e1`),
+  underscores (`1_0`), tabs, line breaks and non-ASCII whitespace are
+  rejected.
 - Hostnames are resolved once; every unique address is scanned, and the
   scanner connects only to those resolved addresses.
 - Every IPv4 and IPv6 answer is checked against the safety policy *before*
   `-4`/`-6` is applied: one unsafe answer refuses the whole run before any
-  connection, even if the flag would have hidden it.
+  connection, even if the flag would have hidden it. This includes answers
+  that mix public addresses with loopback or private ones, and IPv6 answers
+  carrying a zone identifier (such as `%eth0`).
 - Hostnames must be fully qualified (`host.example`, trailing dot allowed) or
-  `localhost`; single-label names such as `printer` are rejected. Targets are
+  `localhost`; single-label names such as `printer` are rejected, as are
+  names with whitespace or invisible characters (such as a soft hyphen or a
+  variation selector) and `xn--` labels that are not valid IDNA. ASCII `xn--`
+  labels are checked with Python's standard-library IDNA 2003 codec, so
+  "valid" means valid under IDNA 2003, not IDNA 2008. Targets are
   compared case-insensitively, ignoring a trailing dot and IP spelling, so
   duplicates are scanned once.
 - `-o FILE` writes the report inside `./reports` (created if missing).
   Relative names are taken relative to it. Paths outside it, `..`, UNC and
-  device paths, Windows device names, alternate data streams and symlinks or
-  junctions are refused. An existing report is only overwritten with
+  device paths, alternate data streams, paths ending in a separator or `.`,
+  and symlinks or junctions are refused. Names below `./reports` must not
+  contain control or invisible characters or `< > " | ? *`, be Windows
+  device names, or end in a space or a dot (Windows would silently strip
+  them). Directories above `./reports` in an absolute path are only checked
+  for containment. An existing report is only overwritten with
   `--force`. All of this is checked before scanning.
 - Ctrl+C during scanning prints or writes the results completed so far,
   marked as interrupted, and exits with `130`.
@@ -70,6 +89,25 @@ On Windows a refused connection takes about 2 seconds to be reported (the
 SYN is retried). The 3 s default leaves room for this; with `--timeout` below
 about 2 s, closed ports on Windows may appear as `filtered`. Windows Defender
 Firewall may also silently drop probes, which then appear as `filtered`.
+
+Name resolution uses the operating system's resolver, and inherits its
+behaviour:
+
+- On Windows, names ending in `.local` may be resolved with multicast DNS,
+  which any device on the local network can answer. They are not blocked:
+  every answer still goes through the safety policy before any connection.
+- A name without a trailing dot may be tried with the system's DNS search
+  suffixes appended, so `host.example` can resolve to `host.example.corp`.
+  Add a trailing dot (`host.example.`) to ask for exactly that name.
+- Internationalized names are converted with Python's built-in IDNA 2003
+  codec, which maps a few names (for example ones with `ß`) differently from
+  IDNA 2008 as used by some browsers.
+- At most 8 lookups can be in flight per process. The limit is shared by all
+  threads of a program that imports NetSentinel; when every slot is held by
+  a lookup that has not returned, further lookups fail at once.
+- A lookup returning more than 4,096 entries is treated as unresolved rather
+  than partly checked. This limits NetSentinel's own processing only; it
+  cannot limit what the system resolver allocates.
 
 Exit codes: `0` scan completed, `1` internal error, `2` usage or validation
 error, `3` safety refusal, `4` no target could be resolved, `130` interrupted.

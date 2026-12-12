@@ -462,3 +462,67 @@ def test_real_caps_are_1024(fake_network: Callable[..., Any]) -> None:
     with pytest.raises(ValidationError, match="1024"):
         run_scan(ScanRequest(("10.0.0.5", "10.0.0.6"), tuple(range(1, 514))), _deps(net=net))
     assert net.connects == []
+
+
+@pytest.mark.parametrize("family", [None, socket.AF_INET, socket.AF_INET6])
+def test_scoped_ipv4_mapped_answer_refused_before_any_connect(
+    fake_dns: Callable[..., Any], fake_network: Callable[..., Any], family: int | None
+) -> None:
+    raw = [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0)),
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:10.0.0.9", 0, 0, 2)),
+    ]
+    dns, net = fake_dns({"mapped.test": raw}, raw=True), fake_network()
+    config = ScanConfig(family=family)
+    with pytest.raises(SafetyViolation) as info:
+        run_scan(ScanRequest(("mapped.test",), (80,), config), _deps(dns, net))
+    assert info.value.reason_code == "zone-id"
+    assert net.connects == []
+
+
+def test_target_over_dns_entry_ceiling_is_unresolved_and_others_still_scanned(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_dns: Callable[..., Any],
+    fake_network: Callable[..., Any],
+) -> None:
+    from netsentinel import resolver
+
+    monkeypatch.setattr(resolver, "MAX_DNS_ENTRIES", 2)
+    dns = fake_dns({"many.test": ["10.0.0.1", "10.0.0.2", "8.8.8.8"], "ok.test": ["10.0.0.5"]})
+    net = fake_network()
+    summary = run_scan(ScanRequest(("many.test", "ok.test"), (80,)), _deps(dns, net))
+    assert [r.status for r in summary.results] == [ScanStatus.UNRESOLVED, ScanStatus.CLOSED]
+    assert net.endpoints == [("10.0.0.5", 80)]
+
+
+@pytest.mark.parametrize("family", [None, socket.AF_INET, socket.AF_INET6])
+@pytest.mark.parametrize("address", ["fd00::1%eth0", "::ffff:10.0.0.9%eth0", "fe80::1%7"])
+def test_string_zone_in_dns_answer_refused_before_any_connect(
+    fake_dns: Callable[..., Any],
+    fake_network: Callable[..., Any],
+    family: int | None,
+    address: str,
+) -> None:
+    raw = [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0)),
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fd00::5", 0, 0, 0)),
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (address, 0, 0, 0)),
+    ]
+    dns, net = fake_dns({"zoned.test": raw}, raw=True), fake_network()
+    with pytest.raises(SafetyViolation) as info:
+        run_scan(ScanRequest(("zoned.test",), (80,), ScanConfig(family=family)), _deps(dns, net))
+    assert info.value.reason_code == "zone-id"
+    assert net.connects == []
+
+
+def test_duplicate_only_answers_over_the_dns_ceiling_leave_target_unresolved(
+    fake_dns: Callable[..., Any], fake_network: Callable[..., Any]
+) -> None:
+    from netsentinel import resolver
+
+    entry = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 0))
+    dns = fake_dns({"dup.test": [entry] * (resolver.MAX_DNS_ENTRIES + 1)}, raw=True)
+    net = fake_network()
+    summary = run_scan(ScanRequest(("dup.test", "10.0.0.2"), (80,)), _deps(dns, net))
+    assert summary.results[0].status is ScanStatus.UNRESOLVED
+    assert net.endpoints == [("10.0.0.2", 80)]

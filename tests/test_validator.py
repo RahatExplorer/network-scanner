@@ -1,5 +1,6 @@
 import ipaddress
 import math
+from typing import Any
 
 import pytest
 
@@ -366,3 +367,270 @@ def test_parse_targets_rejects_bare_string() -> None:
 def test_parse_targets_validates_every_target() -> None:
     with pytest.raises(TargetSpecError):
         parse_targets(["localhost", "127.1"])
+
+
+# --- Phase 2: stricter port, timeout and target input ----------------------
+
+
+@pytest.mark.parametrize("value", ["00", "01", "080", "0080", "065535", "00001"])
+def test_port_with_leading_zeros_rejected(value: str) -> None:
+    with pytest.raises(PortSpecError, match="leading zeros"):
+        parse_port(value)
+
+
+@pytest.mark.parametrize("spec", ["080", "80,081", "080-090", "80-090", " 08 "])
+def test_port_spec_with_leading_zeros_rejected(spec: str) -> None:
+    with pytest.raises(PortSpecError, match="leading zeros"):
+        parse_ports(spec)
+
+
+def test_zero_port_still_reported_as_out_of_range() -> None:
+    with pytest.raises(PortSpecError, match="out of range"):
+        parse_port("0")
+
+
+@pytest.mark.parametrize("value", ["65536", "100000", "9" * 4000])
+def test_long_port_numbers_reported_as_out_of_range(value: str) -> None:
+    with pytest.raises(PortSpecError, match="out of range"):
+        parse_port(value)
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "80\t",
+        "\t80",
+        "22,\t80",
+        "80\n",
+        "80\r",
+        "80\x0b",
+        "80\x0c",
+        "80\x1c",  # str.strip() removes the ASCII separators \x1c-\x1f
+        "80\x1f",
+        "80\x85",
+        "80\xa0",
+        "80\u2028",
+        "80\u3000",
+        "80\x00",
+        "80\x1b[31m",
+        "80;81",
+        "80 81\x7f",
+    ],
+)
+def test_port_spec_with_control_or_foreign_characters_rejected(spec: str) -> None:
+    with pytest.raises(PortSpecError, match="invalid character"):
+        parse_ports(spec)
+
+
+@pytest.mark.parametrize("value", ["1_0", "0_5", "1_0.5", "2.5_0", "1e0_1", "_5", "5_"])
+def test_timeout_with_underscore_separators_rejected(value: str) -> None:
+    with pytest.raises(ConfigError):
+        parse_timeout(value)
+
+
+def test_dns_timeout_with_underscore_separators_rejected() -> None:
+    with pytest.raises(ConfigError):
+        parse_dns_timeout("1_5")
+
+
+@pytest.mark.parametrize("value", ["2", " 2.5 ", "0.05", "30", "30.0", "007", "  3  "])
+def test_plain_timeouts_still_accepted(value: str) -> None:
+    assert parse_timeout(value) == float(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["1e1", "1E1", "5e-1", "+2", "-2", "+0.5", ".5", "5.", "2.5.1", "0x2", "inf", "NaN", "2s"],
+)
+def test_timeout_signs_exponents_and_other_forms_rejected(value: str) -> None:
+    with pytest.raises(ConfigError, match="number of seconds"):
+        parse_timeout(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "\t2",
+        "2\t",
+        "2\n",
+        "\r2",
+        "2\x0b",
+        "2\x0c",
+        "\x1c2",  # str.strip() would remove \x1c-\x1f
+        "2\x1f",
+        "2\x85",
+        "\xa02",
+        "2\u2003",
+        "\u30002",
+        "2\u2028",
+        "2\x00",
+        " \t 2",
+    ],
+)
+def test_timeout_with_control_or_non_ascii_whitespace_rejected(value: str) -> None:
+    with pytest.raises(ConfigError, match="number of seconds"):
+        parse_timeout(value)
+    with pytest.raises(ConfigError, match="number of seconds"):
+        parse_dns_timeout(value)
+
+
+@pytest.mark.parametrize(
+    "texts",
+    [b"10.0.0.1", bytearray(b"10.0.0.1"), memoryview(b"10.0.0.1"), b"", bytearray()],
+)
+def test_parse_targets_rejects_bytes_like_containers(texts: Any) -> None:
+    with pytest.raises(TargetSpecError, match="sequence of strings"):
+        parse_targets(texts)
+
+
+@pytest.mark.parametrize(
+    "item", [b"10.0.0.1", bytearray(b"localhost"), b"\x7f\x00\x00\x01", memoryview(b"a.test")]
+)
+def test_bytes_like_targets_rejected(item: Any) -> None:
+    with pytest.raises(TargetSpecError, match="must be a string"):
+        parse_target(item)
+    with pytest.raises(TargetSpecError, match="must be a string"):
+        parse_targets([item])
+
+
+@pytest.mark.parametrize("value", [b"host.example", bytearray(b"host.example"), None, 5])
+def test_parse_hostname_requires_a_string(value: Any) -> None:
+    with pytest.raises(TargetSpecError, match="must be a string"):
+        parse_hostname(value)
+
+
+# --- Phase 2 audit: direct parse_hostname calls and IDNA edge cases ---------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "a" * 256,
+        "a." * 128,
+        "\xe9" * 300,
+        "a" * 63 + "." + "b" * 63 + "." + "c" * 63 + "." + "d" * 62 + ".e",  # 254 after IDNA
+    ],
+)
+def test_overlong_hostnames_rejected_directly(text: str) -> None:
+    with pytest.raises(TargetSpecError, match="longer than"):
+        parse_hostname(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        " host.example",
+        "host.example ",
+        "host .example",
+        "host\t.example",
+        "host.example\n",
+        "host\xa0.example",
+        "host\u3000example.test",
+        "exa\xadmple.com",  # soft hyphen: IDNA 2003 would delete it silently
+        "exa\u200bmple.com",  # zero-width space: likewise
+        "a\u200db.example",  # zero-width joiner
+        "\ufeffhost.example",  # byte order mark
+        "host\u202e.example",  # right-to-left override
+        "host\x00.example",
+        "host\x7f.example",
+    ],
+)
+def test_whitespace_and_invisible_characters_rejected_directly(text: str) -> None:
+    with pytest.raises(TargetSpecError, match="whitespace or invisible"):
+        parse_hostname(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "xn--zz.example",  # incomplete Punycode
+        "xn--a.example",  # invalid Punycode
+        "xn--zca.example",  # decodes to "\xdf", which IDNA 2003 maps to "ss"
+        "XN--ZZ.example",
+        "host.xn--zz",
+        "ok.xn--bcher-kva.xn--zz.example",
+    ],
+)
+def test_malformed_a_labels_rejected(text: str) -> None:
+    with pytest.raises(TargetSpecError, match="IDNA"):
+        parse_hostname(text)
+
+
+@pytest.mark.parametrize(
+    "text", ["xn--.example", "xn---.example", "xn--a-.example", "xn--abc-.example"]
+)
+def test_empty_or_invalid_a_labels_rejected(text: str) -> None:
+    with pytest.raises(TargetSpecError):
+        parse_hostname(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("xn--bcher-kva.example", "xn--bcher-kva.example"),
+        ("XN--BCHER-KVA.Example", "xn--bcher-kva.example"),
+        ("b\xfccher.example", "xn--bcher-kva.example"),
+        ("B\xdcCHER.example", "xn--bcher-kva.example"),
+        ("b\xfccher.example.", "xn--bcher-kva.example."),
+        ("xn--55qx5d.example", "xn--55qx5d.example"),
+        ("stra\xdfe.example", "strasse.example"),  # IDNA 2003 maps \xdf to "ss"
+        ("a\u3002b.example", "a.b.example"),  # ideographic full stop separates labels
+        ("ab--cd.example", "ab--cd.example"),  # "--" outside "xn--" is plain LDH
+    ],
+)
+def test_valid_idna_names(text: str, expected: str) -> None:
+    assert parse_hostname(text) == expected
+
+
+@pytest.mark.parametrize("text", ["\xe9" * 60 + ".example", "\U0001f600" * 60 + ".example"])
+def test_labels_too_long_after_idna_rejected(text: str) -> None:
+    with pytest.raises(TargetSpecError):
+        parse_hostname(text)
+
+
+def test_parse_target_and_parse_hostname_agree_on_invisible_characters() -> None:
+    for text in ["exa\xadmple.com", "exa\u200bmple.com"]:
+        with pytest.raises(TargetSpecError):
+            parse_target(text)
+        with pytest.raises(TargetSpecError):
+            parse_hostname(text)
+
+
+# --- Phase 2 round 2: RFC 3454 table B.1 characters --------------------------
+
+
+@pytest.mark.parametrize(
+    "char",
+    [
+        "\u034f",
+        "\u180b",
+        "\u180c",
+        "\u180d",
+        "\ufe0f",
+        "\ufe00",
+        "\u1806",
+        "\u00ad",
+        "\u200b",
+        "\u2060",
+    ],
+)
+def test_characters_idna_maps_to_nothing_rejected(char: str) -> None:
+    """IDNA 2003 deletes these silently, so the name would change unseen."""
+    text = f"exa{char}mple.com"
+    assert text.encode("idna") == b"example.com"  # what would otherwise happen
+    with pytest.raises(TargetSpecError, match="whitespace or invisible"):
+        parse_hostname(text)
+    with pytest.raises(TargetSpecError):
+        parse_target(text)
+
+
+@pytest.mark.parametrize("char", ["\u034f", "\u180b", "\u180c", "\u180d", "\ufe0f"])
+def test_printable_table_b1_characters_rejected_in_any_position(char: str) -> None:
+    for text in [f"{char}host.example", f"host.example{char}", f"ho{char}st.exa{char}mple"]:
+        with pytest.raises(TargetSpecError, match="whitespace or invisible"):
+            parse_hostname(text)
+
+
+def test_ordinary_combining_marks_still_accepted() -> None:
+    # U+0301 (combining acute) is not in table B.1; IDNA 2003 normalises it.
+    assert parse_hostname("e\u0301xample.com") == parse_hostname("\u00e9xample.com")

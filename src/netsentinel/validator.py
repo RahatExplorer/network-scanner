@@ -6,6 +6,7 @@ The safety decision is made later, on resolved addresses, by ``safety``.
 
 import ipaddress
 import re
+import stringprep
 from collections.abc import Sequence
 
 from netsentinel.config import (
@@ -30,6 +31,8 @@ _LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 # such as "127.1", "2130706433" or "0x7f.1".
 _NUMERIC_LABEL_RE = re.compile(r"(?:0x[0-9a-f]*|[0-9]+)\Z")
 _SHOW_LIMIT = 40
+_PORT_SPEC_CHARS = frozenset("0123456789,- ")
+_DECIMAL_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?\Z")
 
 
 def _show(value: object) -> str:
@@ -43,8 +46,8 @@ def _show(value: object) -> str:
 def parse_port(value: str | int) -> int:
     """Parse one TCP port number (1-65535).
 
-    Strings must be plain ASCII decimal digits: no sign, whitespace or other
-    numeral systems.
+    Strings must be plain ASCII decimal digits: no sign, whitespace, leading
+    zeros or other numeral systems.
     """
     if isinstance(value, bool):
         raise PortSpecError(f"invalid port {_show(value)}")
@@ -53,6 +56,8 @@ def parse_port(value: str | int) -> int:
     elif isinstance(value, str):
         if not value or not value.isascii() or not value.isdigit():
             raise PortSpecError(f"invalid port {_show(value)}: expected a decimal number")
+        if len(value) > 1 and value.startswith("0"):
+            raise PortSpecError(f"invalid port {_show(value)}: leading zeros are not allowed")
         if len(value) > len(str(MAX_PORT)):
             raise PortSpecError(f"port {_show(value)} is out of range ({MIN_PORT}-{MAX_PORT})")
         number = int(value)
@@ -66,8 +71,10 @@ def parse_port(value: str | int) -> int:
 def parse_ports(spec: str, *, max_ports: int = MAX_PORTS) -> tuple[int, ...]:
     """Parse a port specification such as ``"80"``, ``"22,80,443"`` or ``"1-1024"``.
 
-    The total size is checked before any range is expanded. Returns the
-    unique ports in ascending order.
+    Only ASCII digits, commas, hyphens and spaces are accepted; tabs and other
+    control characters are rejected rather than silently stripped. The total
+    size is checked before any range is expanded. Returns the unique ports in
+    ascending order.
     """
     if not isinstance(spec, str):
         raise PortSpecError("port specification must be a string")
@@ -75,6 +82,9 @@ def parse_ports(spec: str, *, max_ports: int = MAX_PORTS) -> tuple[int, ...]:
         raise PortSpecError(
             f"port specification is too long (maximum {MAX_PORT_SPEC_LENGTH} characters)"
         )
+    for char in spec:
+        if char not in _PORT_SPEC_CHARS:
+            raise PortSpecError(f"port specification contains an invalid character {_show(char)}")
     if not spec.strip():
         raise PortSpecError("port specification must not be empty")
 
@@ -108,15 +118,20 @@ def parse_timeout(
     minimum: float = MIN_TIMEOUT,
     maximum: float = MAX_TIMEOUT,
 ) -> float:
-    """Parse a timeout in seconds; it must be finite and within bounds."""
+    """Parse a timeout in seconds; it must be finite and within bounds.
+
+    Text must be a plain decimal number: ASCII digits with an optional
+    fractional part, such as ``2``, ``0.5`` or ``30``, optionally surrounded
+    by ASCII spaces. Signs, exponents (``1e1``), underscore separators
+    (``1_0``), ``inf``/``nan`` and any other character are rejected. The
+    check runs on the original text, so tabs, line breaks and non-ASCII
+    whitespace are rejected rather than stripped.
+    """
     if isinstance(value, str):
-        text = value.strip()
-        if not text or not text.isascii():
+        text = value.strip(" ")
+        if not value.isascii() or not _DECIMAL_RE.match(text):
             raise ConfigError(f"{name} must be a number of seconds, got {_show(value)}")
-        try:
-            number: object = float(text)
-        except ValueError:
-            raise ConfigError(f"{name} must be a number of seconds, got {_show(value)}") from None
+        number: object = float(text)
     else:
         number = value
     return check_seconds(number, name=name, minimum=minimum, maximum=maximum)
@@ -129,13 +144,37 @@ def parse_dns_timeout(value: str | float) -> float:
     )
 
 
+def _check_hostname_text(text: object) -> None:
+    """Type, length and character checks made before any IDNA conversion."""
+    if not isinstance(text, str):
+        raise TargetSpecError("hostname must be a string")
+    if len(text) > MAX_TARGET_LENGTH:
+        raise TargetSpecError(f"hostname is longer than {MAX_TARGET_LENGTH} characters")
+    if any(char.isspace() or not char.isprintable() for char in text):
+        raise TargetSpecError(f"hostname {_show(text)} contains whitespace or invisible characters")
+    # RFC 3454 table B.1: characters IDNA 2003 maps to nothing. Some are
+    # "printable" (combining grapheme joiner, variation selectors), but they
+    # would vanish silently and make two different names resolve alike.
+    if any(stringprep.in_table_b1(char) for char in text):
+        raise TargetSpecError(f"hostname {_show(text)} contains whitespace or invisible characters")
+
+
 def parse_hostname(text: str) -> str:
     """Validate a hostname and return its lower-case ASCII (IDNA) form.
 
     A trailing dot (fully qualified form) is kept. Single-label names other
     than ``localhost`` are rejected, because Windows may resolve them through
     LLMNR or NetBIOS broadcasts that any host on the LAN can answer.
+
+    Non-ASCII names are converted with Python's built-in ``idna`` codec, which
+    implements IDNA 2003 (not IDNA 2008 / UTS #46), so a few names (for
+    example ones containing ``ß``) map differently than in some browsers.
+    That codec silently deletes some invisible characters (soft hyphen,
+    zero-width space), so names containing whitespace or any non-printable
+    character are rejected before conversion. ASCII ``xn--`` labels must
+    decode as valid IDNA.
     """
+    _check_hostname_text(text)
     absolute = text.endswith(".")
     name = text[:-1] if absolute else text
     if not name:
@@ -162,6 +201,7 @@ def parse_hostname(text: str) -> str:
     for label in labels:
         if not _LABEL_RE.match(label):
             raise TargetSpecError(f"invalid hostname {_show(text)}")
+    _check_a_labels(labels, text)
     if labels[-1].isdigit():
         raise TargetSpecError(f"invalid hostname {_show(text)}: top-level label is numeric")
     if len(labels) == 1 and ascii_name != "localhost":
@@ -169,6 +209,20 @@ def parse_hostname(text: str) -> str:
             f"single-label hostname {_show(text)} is not allowed: use a fully qualified name"
         )
     return ascii_name + "." if absolute else ascii_name
+
+
+def _check_a_labels(labels: Sequence[str], text: str) -> None:
+    """Reject ``xn--`` labels that are not valid IDNA (bad Punycode, or one
+    that does not round-trip, such as ``xn--zz`` or ``xn--abc-``)."""
+    for label in labels:
+        if not label.startswith("xn--"):
+            continue
+        try:
+            label.encode("ascii").decode("idna")
+        except UnicodeError:
+            raise TargetSpecError(
+                f"invalid hostname {_show(text)}: {_show(label)} is not a valid IDNA label"
+            ) from None
 
 
 def target_key(spec: TargetSpec) -> tuple[str, str]:
@@ -218,7 +272,7 @@ def parse_targets(texts: Sequence[str]) -> tuple[tuple[str, TargetSpec], ...]:
     Duplicates are detected after normalisation (case, trailing dot, IPv6
     spelling, IPv4-mapped form); the first spelling is kept as the label.
     """
-    if isinstance(texts, str):
+    if isinstance(texts, (str, bytes, bytearray, memoryview)):
         raise TargetSpecError("targets must be a sequence of strings")
     if not texts:
         raise TargetSpecError("at least one target is required")

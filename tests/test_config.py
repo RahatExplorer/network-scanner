@@ -32,6 +32,7 @@ def test_approved_limits() -> None:
     assert config.MAX_TARGET_LENGTH == 255
     assert config.MAX_TOTAL_PROBES == 1024
     assert config.MAX_CONCURRENT_DNS_LOOKUPS == 8
+    assert config.MAX_DNS_ENTRIES == 4096
     assert config.REPORTS_DIR == "reports"
 
 
