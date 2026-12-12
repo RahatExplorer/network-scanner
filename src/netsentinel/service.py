@@ -8,6 +8,11 @@ Order is a security property:
    connection is attempted, and before any -4/-6 filtering, so an unsafe
    answer in the other family still refuses the whole invocation.
 4. The scanner connects only to the stored resolved socket addresses.
+
+``run_scan`` runs two private stages: ``_plan_scan`` (steps 1-3 plus the
+-4/-6 filter and the probe limit; it never creates a socket) builds an
+immutable ``_ScanPlan``, and ``_execute_plan`` scans exactly what the plan
+holds (step 4).
 """
 
 import ipaddress
@@ -110,30 +115,54 @@ def _unresolved(label: str, error: ResolutionError) -> ScanResult:
     )
 
 
-# One ordered pipeline: the step order is itself a safety property.
-def run_scan(  # noqa: PLR0912, PLR0915
-    request: ScanRequest, deps: ScanDeps | None = None
-) -> ScanSummary:
-    """Run the full pipeline and return the results.
+type _Prepared = list[Target | ScanResult]
+"""Targets in their original order; unresolved ones are ``ScanResult`` placeholders."""
+
+
+@dataclass(frozen=True, slots=True)
+class _ScanPlan:
+    """Approved work, in scan order. Private: built only by ``_plan_scan``.
+
+    By the time a plan exists every DNS answer of every target has passed the
+    safety policy, the -4/-6 restriction has been applied and the probe limit
+    has been checked. ``_execute_plan`` only connects to the stored socket
+    addresses; it never resolves, re-checks or widens anything.
+    """
+
+    started_at: datetime
+    items: tuple[Target | ScanResult, ...]
+    ports: tuple[int, ...]
+    timeout: float
+    total_probes: int
+
+
+def _now_function(deps: ScanDeps) -> Callable[[], datetime]:
+    return deps.now if deps.now is not None else _utc_now
+
+
+def _has_targets(prepared: _Prepared) -> bool:
+    return any(isinstance(item, Target) for item in prepared)
+
+
+def _parse_specs(
+    targets: tuple[str, ...], family: int | None
+) -> tuple[tuple[str, TargetSpec], ...]:
+    """Step 1: parse and de-duplicate every target before any lookup."""
+    specs = parse_targets(targets)
+    for label, spec in specs:
+        _check_family(label, spec, family)
+    return specs
+
+
+def _resolve_specs(
+    specs: tuple[tuple[str, TargetSpec], ...], config: ScanConfig, deps: ScanDeps
+) -> tuple[_Prepared, list[ResolutionError]]:
+    """Step 2: resolve each hostname once, asking for every address family.
 
     Raises:
-        ValidationError: invalid targets, family mismatch or too many probes.
-        NoResolvableTargets: no target has an address to scan.
-        SafetyViolation: any DNS answer of any target was refused.
-        ScanInterrupted: Ctrl+C during scanning; carries the partial results.
+        NoResolvableTargets: no target has an address.
     """
-    deps = deps if deps is not None else ScanDeps()
-    now = deps.now if deps.now is not None else _utc_now
-    config = request.config
-    started_at = now()
-
-    # 1. Parse and de-duplicate everything before any lookup.
-    specs = parse_targets(request.targets)
-    for label, spec in specs:
-        _check_family(label, spec, config.family)
-
-    # 2. Resolve each hostname once, asking for every address family.
-    prepared: list[Target | ScanResult] = []
+    prepared: _Prepared = []
     failures: list[ResolutionError] = []
     for label, spec in specs:
         if isinstance(spec, HostName):
@@ -150,51 +179,108 @@ def run_scan(  # noqa: PLR0912, PLR0915
             addresses = (resolve_literal(spec),)
         prepared.append(Target(label=label, addresses=addresses))
 
-    if not any(isinstance(item, Target) for item in prepared):
+    if not _has_targets(prepared):
         raise NoResolvableTargets(tuple(failures))
+    return prepared, failures
 
-    # 3. Every answer of every target must pass before anything is filtered
-    #    or scanned.
-    policy = SafetyPolicy(allow_public=config.allow_public)
+
+def _approve(prepared: _Prepared, policy: SafetyPolicy) -> None:
+    """Step 3: every answer of every target must pass, before any filtering.
+
+    Raises:
+        SafetyViolation: for the first target with a refused answer.
+    """
     for item in prepared:
         if isinstance(item, Target):
             check_target(item.label, (address.ip for address in item.addresses), policy)
 
-    # 4. Apply the -4/-6 restriction to the approved answers.
-    if config.family is not None:
-        family_name = _FAMILY_NAMES[config.family]
-        for index, item in enumerate(prepared):
-            if not isinstance(item, Target):
-                continue
-            kept = tuple(a for a in item.addresses if a.family == config.family)
-            if kept:
-                prepared[index] = Target(label=item.label, addresses=kept)
-            else:
-                error = ResolutionError(item.label, f"{item.label} has no {family_name} addresses")
-                failures.append(error)
-                prepared[index] = _unresolved(item.label, error)
-        if not any(isinstance(item, Target) for item in prepared):
-            raise NoResolvableTargets(tuple(failures))
 
-    targets = [item for item in prepared if isinstance(item, Target)]
-    total_probes = sum(len(target.addresses) for target in targets) * len(request.ports)
+def _filter_family(
+    prepared: _Prepared, failures: list[ResolutionError], family: int | None
+) -> _Prepared:
+    """Step 4: apply the -4/-6 restriction to the approved answers.
+
+    A target left with no address becomes an unresolved placeholder in place;
+    its error is appended to ``failures``.
+
+    Raises:
+        NoResolvableTargets: no target has an address in the selected family.
+    """
+    if family is None:
+        return prepared
+    family_name = _FAMILY_NAMES[family]
+    filtered: _Prepared = []
+    for item in prepared:
+        if not isinstance(item, Target):
+            filtered.append(item)
+            continue
+        kept = tuple(address for address in item.addresses if address.family == family)
+        if kept:
+            filtered.append(Target(label=item.label, addresses=kept))
+        else:
+            error = ResolutionError(item.label, f"{item.label} has no {family_name} addresses")
+            failures.append(error)
+            filtered.append(_unresolved(item.label, error))
+    if not _has_targets(filtered):
+        raise NoResolvableTargets(tuple(failures))
+    return filtered
+
+
+def _count_probes(prepared: _Prepared, ports: tuple[int, ...]) -> int:
+    """The probe limit, counted on the filtered addresses.
+
+    Raises:
+        ValidationError: the scan would need more than ``MAX_TOTAL_PROBES``.
+    """
+    addresses = sum(len(item.addresses) for item in prepared if isinstance(item, Target))
+    total_probes = addresses * len(ports)
     if total_probes > MAX_TOTAL_PROBES:
         raise ValidationError(
             f"scan would need {total_probes} probes; the maximum is {MAX_TOTAL_PROBES}"
         )
+    return total_probes
 
-    # 5. Connect only to the stored addresses, in target order. Completed
-    #    results survive Ctrl+C.
+
+def _plan_scan(request: ScanRequest, deps: ScanDeps) -> _ScanPlan:
+    """Steps 1-4. Never creates a socket. The step order is a safety property.
+
+    A Ctrl+C here is an ordinary ``KeyboardInterrupt``: nothing has been
+    scanned yet, so there are no partial results to keep.
+    """
+    config = request.config
+    started_at = _now_function(deps)()
+    specs = _parse_specs(request.targets, config.family)
+    prepared, failures = _resolve_specs(specs, config, deps)
+    _approve(prepared, SafetyPolicy(allow_public=config.allow_public))
+    prepared = _filter_family(prepared, failures, config.family)
+    total_probes = _count_probes(prepared, request.ports)
+    return _ScanPlan(
+        started_at=started_at,
+        items=tuple(prepared),
+        ports=request.ports,
+        timeout=config.timeout,
+        total_probes=total_probes,
+    )
+
+
+def _execute_plan(plan: _ScanPlan, deps: ScanDeps, now: Callable[[], datetime]) -> ScanSummary:
+    """Step 5: connect only to the stored addresses, in plan order.
+
+    Completed results survive Ctrl+C.
+
+    Raises:
+        ScanInterrupted: Ctrl+C during scanning; carries the partial results.
+    """
     results: list[ScanResult] = []
     try:
-        for item in prepared:
+        for item in plan.items:
             if isinstance(item, ScanResult):
                 results.append(item)
                 continue
             for result in iter_scan(
                 [item],
-                request.ports,
-                timeout=config.timeout,
+                plan.ports,
+                timeout=plan.timeout,
                 socket_factory=deps.socket_factory,
                 clock=deps.clock,
             ):
@@ -202,8 +288,28 @@ def run_scan(  # noqa: PLR0912, PLR0915
                 results.append(result)  # noqa: PERF402
     except KeyboardInterrupt as exc:
         partial = ScanSummary(
-            started_at=started_at, finished_at=now(), results=tuple(results), interrupted=True
+            started_at=plan.started_at,
+            finished_at=now(),
+            results=tuple(results),
+            interrupted=True,
         )
         raise ScanInterrupted(partial) from exc
 
-    return ScanSummary(started_at=started_at, finished_at=now(), results=tuple(results))
+    return ScanSummary(started_at=plan.started_at, finished_at=now(), results=tuple(results))
+
+
+def run_scan(request: ScanRequest, deps: ScanDeps | None = None) -> ScanSummary:
+    """Run the full pipeline and return the results.
+
+    Planning (validation, resolution, safety, filtering, limits) finishes
+    before execution creates the first socket.
+
+    Raises:
+        ValidationError: invalid targets, family mismatch or too many probes.
+        NoResolvableTargets: no target has an address to scan.
+        SafetyViolation: any DNS answer of any target was refused.
+        ScanInterrupted: Ctrl+C during scanning; carries the partial results.
+    """
+    deps = deps if deps is not None else ScanDeps()
+    plan = _plan_scan(request, deps)
+    return _execute_plan(plan, deps, _now_function(deps))

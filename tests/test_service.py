@@ -1,3 +1,4 @@
+import dataclasses
 import ipaddress
 import socket
 import threading
@@ -17,7 +18,7 @@ from netsentinel.errors import (
     TargetSpecError,
     ValidationError,
 )
-from netsentinel.models import ScanStatus
+from netsentinel.models import ScanResult, ScanStatus, Target
 from netsentinel.resolver import resolve_literal
 from netsentinel.service import ScanDeps, ScanInterrupted, ScanRequest, run_scan
 
@@ -526,3 +527,288 @@ def test_duplicate_only_answers_over_the_dns_ceiling_leave_target_unresolved(
     summary = run_scan(ScanRequest(("dup.test", "10.0.0.2"), (80,)), _deps(dns, net))
     assert summary.results[0].status is ScanStatus.UNRESOLVED
     assert net.endpoints == [("10.0.0.2", 80)]
+
+
+# --- Phase 3 P0.3: private planning and execution stages --------------------
+
+
+class _NoSockets:
+    """A socket factory that fails the test if planning ever creates a socket."""
+
+    def __call__(self, *_args: Any) -> Any:
+        raise AssertionError("planning must never create a socket")
+
+
+@pytest.mark.parametrize(
+    ("targets", "config", "error"),
+    [
+        (("10.0.0.5", "dual.test"), ScanConfig(), None),
+        (("10.0.0.5", "8.8.8.8"), ScanConfig(), SafetyViolation),
+        (("missing.test",), ScanConfig(), NoResolvableTargets),
+        (("v6only.test",), ScanConfig(family=socket.AF_INET), NoResolvableTargets),
+        (("::1", "dual.test"), ScanConfig(family=socket.AF_INET), TargetSpecError),
+    ],
+)
+def test_planning_never_creates_a_socket(
+    fake_dns: Callable[..., Any],
+    targets: tuple[str, ...],
+    config: ScanConfig,
+    error: type[Exception] | None,
+) -> None:
+    dns = fake_dns({"dual.test": ["10.0.0.6", "fd00::6"], "v6only.test": ["fd00::7"]})
+    deps = ScanDeps(getaddrinfo=dns, socket_factory=_NoSockets())
+    request = ScanRequest(targets, (80, 443), config)
+    if error is None:
+        plan = service._plan_scan(request, deps)
+        assert plan.total_probes == 6
+    else:
+        with pytest.raises(error):
+            service._plan_scan(request, deps)
+
+
+def test_planning_probe_limit_failure_creates_no_socket(
+    monkeypatch: pytest.MonkeyPatch, fake_dns: Callable[..., Any]
+) -> None:
+    monkeypatch.setattr(service, "MAX_TOTAL_PROBES", 3)
+    deps = ScanDeps(getaddrinfo=fake_dns(), socket_factory=_NoSockets())
+    with pytest.raises(ValidationError, match="4 probes; the maximum is 3"):
+        service._plan_scan(ScanRequest(("10.0.0.5", "10.0.0.6"), (1, 2)), deps)
+
+
+def test_family_mismatch_is_raised_before_any_lookup(fake_dns: Callable[..., Any]) -> None:
+    dns = fake_dns({"a.test": ["10.0.0.5"]})
+    request = ScanRequest(("a.test", "::1"), (80,), ScanConfig(family=socket.AF_INET))
+    with pytest.raises(TargetSpecError, match="-4"):
+        service._plan_scan(request, ScanDeps(getaddrinfo=dns))
+    assert dns.calls == []
+
+
+def test_plan_resolves_each_hostname_once_for_every_family(
+    fake_dns: Callable[..., Any],
+) -> None:
+    dns = fake_dns({"a.test": ["10.0.0.5", "fd00::5"], "b.test": ["10.0.0.6"]})
+    request = ScanRequest(("a.test", "A.TEST", "b.test", "a.test"), (80,))
+    plan = service._plan_scan(request, ScanDeps(getaddrinfo=dns))
+    assert dns.hosts == ["a.test", "b.test"]
+    assert {call[2] for call in dns.calls} == {socket.AF_UNSPEC}
+    assert [item.label for item in plan.items] == ["a.test", "b.test"]
+
+
+def test_plan_keeps_target_order_and_unresolved_placeholders_in_place(
+    fake_dns: Callable[..., Any],
+) -> None:
+    dns = fake_dns({"b.test": ["10.0.0.6", "fd00::6"]})
+    request = ScanRequest(("10.0.0.5", "missing.test", "b.test"), (443, 22), ScanConfig(timeout=2))
+    plan = service._plan_scan(request, ScanDeps(getaddrinfo=dns))
+    assert isinstance(plan.items, tuple)
+    first, second, third = plan.items
+    assert isinstance(first, Target)
+    assert [str(a.ip) for a in first.addresses] == ["10.0.0.5"]
+    assert isinstance(second, ScanResult)
+    assert (second.target, second.status) == ("missing.test", ScanStatus.UNRESOLVED)
+    assert isinstance(third, Target)
+    assert [str(a.ip) for a in third.addresses] == ["10.0.0.6", "fd00::6"]
+    assert plan.ports == (22, 443)
+    assert plan.timeout == 2
+    assert plan.total_probes == 6
+
+
+def test_plan_is_immutable(fake_dns: Callable[..., Any]) -> None:
+    plan = service._plan_scan(ScanRequest(("10.0.0.5",), (80,)), ScanDeps(getaddrinfo=fake_dns()))
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        plan.items = ()  # type: ignore[misc]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        plan.total_probes = 0  # type: ignore[misc]
+
+
+def test_family_filter_keeps_placeholders_and_narrows_targets(
+    fake_dns: Callable[..., Any],
+) -> None:
+    dns = fake_dns({"dual.test": ["10.0.0.6", "fd00::6"]})
+    request = ScanRequest(("missing.test", "dual.test"), (80,), ScanConfig(family=socket.AF_INET6))
+    plan = service._plan_scan(request, ScanDeps(getaddrinfo=dns))
+    placeholder, target = plan.items
+    assert isinstance(placeholder, ScanResult)
+    assert placeholder.target == "missing.test"
+    assert isinstance(target, Target)
+    assert [str(a.ip) for a in target.addresses] == ["fd00::6"]
+    assert plan.total_probes == 1
+
+
+def test_no_resolvable_targets_keeps_failures_in_target_order(
+    fake_dns: Callable[..., Any],
+) -> None:
+    dns = fake_dns({"v4only.test": ["10.0.0.5"], "v4too.test": ["10.0.0.6"]})
+    request = ScanRequest(
+        ("v4only.test", "missing.test", "v4too.test"), (80,), ScanConfig(family=socket.AF_INET6)
+    )
+    with pytest.raises(NoResolvableTargets) as info:
+        service._plan_scan(request, ScanDeps(getaddrinfo=dns))
+    # Resolution failures first, then family-filter failures in target order.
+    assert [failure.host for failure in info.value.failures] == [
+        "missing.test",
+        "v4only.test",
+        "v4too.test",
+    ]
+    assert "has no IPv6 addresses" in str(info.value.failures[1])
+
+
+def test_unsafe_answer_hidden_by_the_family_filter_still_blocks_the_plan(
+    fake_dns: Callable[..., Any],
+) -> None:
+    dns = fake_dns({"split.test": ["fd00::5", "8.8.8.8"]})
+    request = ScanRequest(("split.test",), (80,), ScanConfig(family=socket.AF_INET6))
+    with pytest.raises(SafetyViolation, match=r"split\.test"):
+        service._plan_scan(request, ScanDeps(getaddrinfo=dns, socket_factory=_NoSockets()))
+
+
+def test_first_safety_refusal_is_the_one_reported(fake_dns: Callable[..., Any]) -> None:
+    request = ScanRequest(("10.0.0.5", "8.8.8.8", "1.1.1.1"), (80,))
+    with pytest.raises(SafetyViolation) as info:
+        service._plan_scan(request, ScanDeps(getaddrinfo=fake_dns()))
+    assert "8.8.8.8" in str(info.value)
+    assert "1.1.1.1" not in str(info.value)
+
+
+def test_probe_limit_counts_only_addresses_left_after_family_filter(
+    monkeypatch: pytest.MonkeyPatch, fake_dns: Callable[..., Any]
+) -> None:
+    dns = fake_dns({"dual.test": ["10.0.0.5", "10.0.0.6", "fd00::5", "fd00::6"]})
+    monkeypatch.setattr(service, "MAX_TOTAL_PROBES", 4)
+    v4 = ScanRequest(("dual.test",), (1, 2), ScanConfig(family=socket.AF_INET))
+    assert service._plan_scan(v4, ScanDeps(getaddrinfo=dns)).total_probes == 4
+    with pytest.raises(ValidationError, match="8 probes"):
+        service._plan_scan(ScanRequest(("dual.test",), (1, 2)), ScanDeps(getaddrinfo=dns))
+    monkeypatch.setattr(service, "MAX_TOTAL_PROBES", 3)
+    with pytest.raises(ValidationError, match="4 probes; the maximum is 3"):
+        service._plan_scan(v4, ScanDeps(getaddrinfo=dns))
+
+
+def test_started_at_is_taken_before_parsing_and_finished_at_after_scanning(
+    monkeypatch: pytest.MonkeyPatch, fake_network: Callable[..., Any]
+) -> None:
+    events: list[str] = []
+    moments = iter([datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 1, 1, 0, 0, 5, tzinfo=UTC)])
+    real_parse = service.parse_targets
+
+    def now() -> datetime:
+        events.append("now")
+        return next(moments)
+
+    def parse(texts: Any) -> Any:
+        events.append("parse")
+        return real_parse(texts)
+
+    net = fake_network()
+    real_call = net.__class__.__call__
+
+    def factory(family: int, type_: int) -> Any:
+        events.append("socket")
+        return real_call(net, family, type_)
+
+    monkeypatch.setattr(service, "parse_targets", parse)
+    summary = run_scan(ScanRequest(("10.0.0.5",), (80,)), ScanDeps(socket_factory=factory, now=now))
+    assert events == ["now", "parse", "socket", "now"]
+    assert summary.started_at == datetime(2026, 1, 1, tzinfo=UTC)
+    assert summary.finished_at == datetime(2026, 1, 1, 0, 0, 5, tzinfo=UTC)
+
+
+def test_interrupt_during_resolution_stays_a_plain_keyboard_interrupt(
+    monkeypatch: pytest.MonkeyPatch, fake_network: Callable[..., Any]
+) -> None:
+    calls: list[str] = []
+
+    def interrupted_resolve(*_args: Any, **_kwargs: Any) -> Any:
+        raise KeyboardInterrupt
+
+    def now() -> datetime:
+        calls.append("now")
+        return datetime(2026, 1, 1, tzinfo=UTC)
+
+    monkeypatch.setattr(service, "resolve", interrupted_resolve)
+    net = fake_network()
+    with pytest.raises(KeyboardInterrupt) as info:  # a bare interrupt must fail, not abort
+        run_scan(ScanRequest(("10.0.0.5", "a.test"), (80,)), ScanDeps(socket_factory=net, now=now))
+    assert not isinstance(info.value, ScanInterrupted)
+    assert calls == ["now"]  # no finished_at: nothing was scanned
+    assert net.connects == []
+
+
+def test_execution_connects_only_to_the_planned_socket_addresses_in_order(
+    fake_dns: Callable[..., Any], fake_network: Callable[..., Any], fixed_now: Any
+) -> None:
+    dns = fake_dns({"b.test": ["10.0.0.6", "fd00::6"]})
+    deps = ScanDeps(getaddrinfo=dns, socket_factory=fake_network(), now=fixed_now)
+    plan = service._plan_scan(ScanRequest(("10.0.0.5", "missing.test", "b.test"), (2, 1)), deps)
+    lookups = len(dns.calls)
+    dns.table["b.test"] = ["10.9.9.9"]  # rebinding after planning has no effect
+    net = fake_network()
+    summary = service._execute_plan(plan, ScanDeps(getaddrinfo=dns, socket_factory=net), fixed_now)
+    assert len(dns.calls) == lookups
+    # Exactly the stored socket addresses (with the port filled in), in plan
+    # order: target, then address, then port.
+    assert net.connects == [
+        (address.family, (address.sockaddr[0], port, *address.sockaddr[2:]))
+        for item in plan.items
+        if isinstance(item, Target)
+        for address in item.addresses
+        for port in plan.ports
+    ]
+    assert [(r.target, r.address, r.port) for r in summary.results] == [
+        ("10.0.0.5", "10.0.0.5", 1),
+        ("10.0.0.5", "10.0.0.5", 2),
+        ("missing.test", None, None),
+        ("b.test", "10.0.0.6", 1),
+        ("b.test", "10.0.0.6", 2),
+        ("b.test", "fd00::6", 1),
+        ("b.test", "fd00::6", 2),
+    ]
+    assert summary.started_at == plan.started_at
+    assert summary.finished_at > summary.started_at
+    assert summary.interrupted is False
+
+
+def test_execution_interrupt_keeps_exactly_the_completed_results(
+    fake_dns: Callable[..., Any], fake_network: Callable[..., Any], fixed_now: Any
+) -> None:
+    dns = fake_dns({"b.test": ["10.0.0.6"]})
+    plan = service._plan_scan(
+        ScanRequest(("10.0.0.5", "b.test"), (1, 2)), ScanDeps(getaddrinfo=dns, now=fixed_now)
+    )
+    net = fake_network({("10.0.0.6", 1): KeyboardInterrupt})
+    with pytest.raises(ScanInterrupted) as info:
+        service._execute_plan(plan, ScanDeps(socket_factory=net), fixed_now)
+    partial = info.value.summary
+    assert partial.interrupted is True
+    assert [(r.target, r.port) for r in partial.results] == [("10.0.0.5", 1), ("10.0.0.5", 2)]
+    assert partial.started_at == plan.started_at
+    assert partial.finished_at > partial.started_at
+    assert all(sock.closed for sock in net.sockets)
+    assert net.endpoints == [("10.0.0.5", 1), ("10.0.0.5", 2), ("10.0.0.6", 1)]
+
+
+def test_run_scan_is_planning_followed_by_execution(
+    fake_dns: Callable[..., Any], fake_network: Callable[..., Any], fake_clock: Callable[..., Any]
+) -> None:
+    def deps() -> ScanDeps:
+        moments = iter([datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 1, 2, tzinfo=UTC)])
+        return ScanDeps(
+            getaddrinfo=fake_dns({"b.test": ["10.0.0.6", "fd00::6"]}),
+            socket_factory=fake_network({("10.0.0.6", 22): None}),
+            clock=fake_clock(),
+            now=lambda: next(moments),
+        )
+
+    request = ScanRequest(("10.0.0.5", "missing.test", "b.test"), (22, 80))
+    staged_deps = deps()
+    staged = service._execute_plan(
+        service._plan_scan(request, staged_deps), staged_deps, service._now_function(staged_deps)
+    )
+    assert run_scan(request, deps()) == staged
+
+
+def test_stages_are_not_public_api() -> None:
+    for name in ("plan_scan", "execute_plan", "ScanPlan"):
+        assert not hasattr(service, name)
+    for name in ("_plan_scan", "_execute_plan", "_ScanPlan"):
+        assert hasattr(service, name)
