@@ -118,7 +118,9 @@ def test_usage_errors(run: Callable[..., Run], argv: list[str]) -> None:
     ],
 )
 def test_validation_errors_exit_2_without_network(
-    run: Callable[..., Run], fake_dns: Callable[..., Any], fake_network: Callable[..., Any],
+    run: Callable[..., Run],
+    fake_dns: Callable[..., Any],
+    fake_network: Callable[..., Any],
     argv: list[str],
 ) -> None:
     dns, net = fake_dns(), fake_network()
@@ -399,7 +401,9 @@ def test_family_flags(
 
 @pytest.mark.parametrize("flag", ["-4", "-6"])
 def test_mixed_answers_refused_with_family_flag(
-    run: Callable[..., Run], fake_dns: Callable[..., Any], fake_network: Callable[..., Any],
+    run: Callable[..., Run],
+    fake_dns: Callable[..., Any],
+    fake_network: Callable[..., Any],
     flag: str,
 ) -> None:
     dns = fake_dns({"split.test": ["10.0.0.5", "fd00::5", "8.8.8.8", "2606:4700::1"]})
@@ -664,9 +668,7 @@ def test_absolute_path_outside_reports_rejected(
     assert net.connects == []
 
 
-def test_reports_dir_itself_cannot_be_the_target(
-    run: Callable[..., Run], work_dir: Path
-) -> None:
+def test_reports_dir_itself_cannot_be_the_target(run: Callable[..., Run], work_dir: Path) -> None:
     (work_dir / "reports").mkdir()
     assert run(["-p", "80", "-o", str(work_dir / "reports"), "127.0.0.1"]).code == 2
     assert run(["-p", "80", "-o", ".", "127.0.0.1"]).code == 2
@@ -713,9 +715,7 @@ def test_symlinked_file_escape_rejected_even_with_force(
     assert victim.read_text(encoding="utf-8") == "do not touch\n"
 
 
-def test_symlink_pointing_inside_is_still_rejected(
-    run: Callable[..., Run], work_dir: Path
-) -> None:
+def test_symlink_pointing_inside_is_still_rejected(run: Callable[..., Run], work_dir: Path) -> None:
     real = work_dir / "reports" / "real"
     real.mkdir(parents=True)
     _make_symlink(work_dir / "reports" / "alias", real, directory=True)

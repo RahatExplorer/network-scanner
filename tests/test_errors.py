@@ -22,9 +22,7 @@ def test_every_error_derives_from_base(cls: type[Exception]) -> None:
     assert issubclass(cls, errors.NetSentinelError)
 
 
-@pytest.mark.parametrize(
-    "cls", [errors.PortSpecError, errors.TargetSpecError, errors.ConfigError]
-)
+@pytest.mark.parametrize("cls", [errors.PortSpecError, errors.TargetSpecError, errors.ConfigError])
 def test_input_errors_are_validation_and_value_errors(cls: type[Exception]) -> None:
     assert issubclass(cls, errors.ValidationError)
     assert issubclass(cls, ValueError)

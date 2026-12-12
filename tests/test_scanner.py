@@ -109,9 +109,7 @@ def test_winerror_kept_in_error_info() -> None:
         (OSError(errno.EHOSTUNREACH, "unreachable"), ScanStatus.ERROR),
     ],
 )
-def test_probe_outcomes(
-    fake_network: Callable[..., Any], outcome: Any, status: ScanStatus
-) -> None:
+def test_probe_outcomes(fake_network: Callable[..., Any], outcome: Any, status: ScanStatus) -> None:
     net = fake_network({("10.0.0.5", 80): outcome})
     result = probe_port("host.test", V4, 80, timeout=1.5, socket_factory=net)
     assert result.status is status

@@ -127,8 +127,6 @@ def render(summary: ScanSummary, fmt: str, *, show_closed: bool = False) -> str:
     raise ReportError(f"unsupported report format: {sanitize_ascii(str(fmt))}")
 
 
-def write_report(
-    summary: ScanSummary, out: TextIO, fmt: str, *, show_closed: bool = False
-) -> None:
+def write_report(summary: ScanSummary, out: TextIO, fmt: str, *, show_closed: bool = False) -> None:
     """Write the rendered report to ``out``."""
     out.write(render(summary, fmt, show_closed=show_closed))

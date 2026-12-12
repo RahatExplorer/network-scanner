@@ -152,8 +152,7 @@ def check_target(
     categories = {decision.category for decision in decisions}
     if AddressCategory.PUBLIC in categories and categories & PERMITTED_CATEGORIES:
         raise SafetyViolation(
-            f"refusing to scan {label}: it resolves to both public and "
-            "loopback/private addresses",
+            f"refusing to scan {label}: it resolves to both public and loopback/private addresses",
             reason_code="mixed",
         )
 

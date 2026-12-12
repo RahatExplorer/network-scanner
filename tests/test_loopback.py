@@ -138,8 +138,17 @@ def test_cli_end_to_end_over_loopback(
     with _port(family, listen=True) as open_port, _port(family, listen=False) as closed:
         out, err = io.StringIO(), io.StringIO()
         code = cli.main(
-            ["-p", f"{open_port},{closed}", "--timeout", "5", "--format", "json",
-             "-o", "loopback.json", LOOPBACKS[family]],
+            [
+                "-p",
+                f"{open_port},{closed}",
+                "--timeout",
+                "5",
+                "--format",
+                "json",
+                "-o",
+                "loopback.json",
+                LOOPBACKS[family],
+            ],
             stdout=out,
             stderr=err,
         )
