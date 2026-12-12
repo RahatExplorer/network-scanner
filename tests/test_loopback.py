@@ -8,6 +8,13 @@ Windows note, recorded by ``test_closed_port_with_default_timeout``: Windows
 retries the SYN after a reset, so refusing a closed loopback port takes about
 2 seconds. The 3.0 s default leaves room for that, so a closed port is
 reported as ``closed``; a timeout under about 2 s would report ``filtered``.
+
+macOS note: a closed port here is a port with no socket at all (see
+``_closed_port``). A socket that is bound but not listening does not work as
+a closed port on macOS: its BSD TCP stack silently drops a SYN that matches a
+socket in the CLOSED state (no reset), so the connect times out and is
+correctly reported as ``filtered``. With no socket on the port, every
+platform answers with a reset, which is ``closed``.
 """
 
 import contextlib
@@ -54,8 +61,9 @@ def _require(family: int) -> None:
 def _bound_socket(family: int, *, listen: bool) -> socket.socket:
     """Bind to the loopback address of ``family``; listening only if asked.
 
-    A bound but non-listening socket reserves a port nobody else can take,
-    which makes it a reliable closed port.
+    A bound but non-listening socket is not a portable closed port: Linux and
+    Windows refuse connections to it, but macOS silently drops them. Use
+    ``_closed_port`` for a closed port.
     """
     _require(family)
     host = LOOPBACKS[family]
@@ -80,6 +88,25 @@ def _port(family: int, *, listen: bool) -> Iterator[int]:
         sock.close()
 
 
+@contextlib.contextmanager
+def _closed_port(family: int) -> Iterator[int]:
+    """A free loopback port with no socket at all, refused on every platform.
+
+    The port comes from binding a socket, which is closed before the port is
+    used. Keeping it bound without listening would not do: on macOS the BSD
+    TCP stack silently drops a SYN that matches a socket in the CLOSED state
+    (it answers with a reset only when no socket matches), so the probe
+    would time out and report ``filtered`` instead of ``closed``.
+
+    Between the close and the probe another program could in theory take the
+    port; that would show up as a loud ``open`` failure, never a silent pass.
+    """
+    sock = _bound_socket(family, listen=False)
+    port: int = sock.getsockname()[1]
+    sock.close()
+    yield port
+
+
 def _address(family: int) -> ResolvedAddress:
     import ipaddress
 
@@ -101,7 +128,7 @@ def test_open_port(family: int) -> None:
 
 @P
 def test_closed_port_reported_closed_with_enough_time(family: int) -> None:
-    with _port(family, listen=False) as port:
+    with _closed_port(family) as port:
         result = probe_port("loopback", _address(family), port, timeout=5.0)
     assert result.status is ScanStatus.CLOSED
     assert result.error is None
@@ -115,7 +142,7 @@ def test_closed_port_with_default_timeout(family: int) -> None:
     enough room for it, on every platform.
     """
     assert DEFAULT_TIMEOUT == 3.0
-    with _port(family, listen=False) as port:
+    with _closed_port(family) as port:
         started = time.perf_counter()
         result = probe_port("loopback", _address(family), port, timeout=DEFAULT_TIMEOUT)
         elapsed = time.perf_counter() - started
@@ -125,7 +152,7 @@ def test_closed_port_with_default_timeout(family: int) -> None:
 
 @P
 def test_short_timeout_never_reports_open(family: int) -> None:
-    with _port(family, listen=False) as port:
+    with _closed_port(family) as port:
         result = probe_port("loopback", _address(family), port, timeout=0.05)
     assert result.status in (ScanStatus.CLOSED, ScanStatus.FILTERED)
 
@@ -135,7 +162,7 @@ def test_cli_end_to_end_over_loopback(
     family: int, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    with _port(family, listen=True) as open_port, _port(family, listen=False) as closed:
+    with _port(family, listen=True) as open_port, _closed_port(family) as closed:
         out, err = io.StringIO(), io.StringIO()
         code = cli.main(
             [
