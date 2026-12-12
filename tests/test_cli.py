@@ -2,6 +2,7 @@ import builtins
 import io
 import json
 import logging
+import os
 import socket
 import sys
 from collections.abc import Callable
@@ -118,7 +119,9 @@ def test_usage_errors(run: Callable[..., Run], argv: list[str]) -> None:
     ],
 )
 def test_validation_errors_exit_2_without_network(
-    run: Callable[..., Run], fake_dns: Callable[..., Any], fake_network: Callable[..., Any],
+    run: Callable[..., Run],
+    fake_dns: Callable[..., Any],
+    fake_network: Callable[..., Any],
     argv: list[str],
 ) -> None:
     dns, net = fake_dns(), fake_network()
@@ -399,7 +402,9 @@ def test_family_flags(
 
 @pytest.mark.parametrize("flag", ["-4", "-6"])
 def test_mixed_answers_refused_with_family_flag(
-    run: Callable[..., Run], fake_dns: Callable[..., Any], fake_network: Callable[..., Any],
+    run: Callable[..., Run],
+    fake_dns: Callable[..., Any],
+    fake_network: Callable[..., Any],
     flag: str,
 ) -> None:
     dns = fake_dns({"split.test": ["10.0.0.5", "fd00::5", "8.8.8.8", "2606:4700::1"]})
@@ -664,9 +669,7 @@ def test_absolute_path_outside_reports_rejected(
     assert net.connects == []
 
 
-def test_reports_dir_itself_cannot_be_the_target(
-    run: Callable[..., Run], work_dir: Path
-) -> None:
+def test_reports_dir_itself_cannot_be_the_target(run: Callable[..., Run], work_dir: Path) -> None:
     (work_dir / "reports").mkdir()
     assert run(["-p", "80", "-o", str(work_dir / "reports"), "127.0.0.1"]).code == 2
     assert run(["-p", "80", "-o", ".", "127.0.0.1"]).code == 2
@@ -680,10 +683,57 @@ def test_directory_as_report_rejected(run: Callable[..., Run], work_dir: Path) -
 
 
 def _make_symlink(link: Path, target: Path, *, directory: bool) -> None:
+    """Create a real symlink, or skip the test where that is not permitted.
+
+    With NETSENTINEL_REQUIRE_SYMLINKS=1 (set by CI on Linux and macOS) the test
+    fails instead, so the symlink tests can never be skipped unnoticed there.
+    """
     try:
         link.symlink_to(target, target_is_directory=directory)
     except (OSError, NotImplementedError) as exc:
+        if os.environ.get("NETSENTINEL_REQUIRE_SYMLINKS") == "1":
+            pytest.fail(f"NETSENTINEL_REQUIRE_SYMLINKS=1 but a symlink could not be created: {exc}")
         pytest.skip(f"cannot create symlinks here: {exc}")
+
+
+def _refuse_symlinks(*_args: Any, **_kwargs: Any) -> None:
+    raise OSError(1314, "A required privilege is not held by the client")
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "true", "yes"])
+def test_symlink_helper_skips_unless_symlinks_are_required(
+    monkeypatch: pytest.MonkeyPatch, work_dir: Path, value: str | None
+) -> None:
+    if value is None:
+        monkeypatch.delenv("NETSENTINEL_REQUIRE_SYMLINKS", raising=False)
+    else:
+        monkeypatch.setenv("NETSENTINEL_REQUIRE_SYMLINKS", value)
+    monkeypatch.setattr(Path, "symlink_to", _refuse_symlinks)
+    with pytest.raises(pytest.skip.Exception, match="cannot create symlinks here"):
+        _make_symlink(work_dir / "link", work_dir, directory=True)
+
+
+def test_symlink_helper_fails_when_symlinks_are_required(
+    monkeypatch: pytest.MonkeyPatch, work_dir: Path
+) -> None:
+    monkeypatch.setenv("NETSENTINEL_REQUIRE_SYMLINKS", "1")
+    monkeypatch.setattr(Path, "symlink_to", _refuse_symlinks)
+    with pytest.raises(pytest.fail.Exception, match="NETSENTINEL_REQUIRE_SYMLINKS=1"):
+        _make_symlink(work_dir / "link", work_dir, directory=True)
+
+
+def test_symlink_helper_creates_the_link_when_permitted(
+    monkeypatch: pytest.MonkeyPatch, work_dir: Path
+) -> None:
+    calls: list[tuple[Path, Path, bool]] = []
+
+    def record(self: Path, target: Path, target_is_directory: bool = False) -> None:
+        calls.append((self, target, target_is_directory))
+
+    monkeypatch.setenv("NETSENTINEL_REQUIRE_SYMLINKS", "1")
+    monkeypatch.setattr(Path, "symlink_to", record)
+    _make_symlink(work_dir / "link", work_dir, directory=True)
+    assert calls == [(work_dir / "link", work_dir, True)]
 
 
 def test_symlinked_directory_escape_rejected(
@@ -713,9 +763,7 @@ def test_symlinked_file_escape_rejected_even_with_force(
     assert victim.read_text(encoding="utf-8") == "do not touch\n"
 
 
-def test_symlink_pointing_inside_is_still_rejected(
-    run: Callable[..., Run], work_dir: Path
-) -> None:
+def test_symlink_pointing_inside_is_still_rejected(run: Callable[..., Run], work_dir: Path) -> None:
     real = work_dir / "reports" / "real"
     real.mkdir(parents=True)
     _make_symlink(work_dir / "reports" / "alias", real, directory=True)

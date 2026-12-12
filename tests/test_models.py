@@ -59,9 +59,7 @@ def test_ipv6_resolved_address_keeps_flowinfo_and_scope() -> None:
 def test_resolved_address_rejects_inconsistent_values(
     family: int, ip: str, sockaddr: tuple[object, ...]
 ) -> None:
-    with pytest.raises(
-        ValueError, match=r"requires an IPv[46] address|unsupported address family"
-    ):
+    with pytest.raises(ValueError, match=r"requires an IPv[46] address|unsupported address family"):
         ResolvedAddress(family, ipaddress.ip_address(ip), sockaddr)  # type: ignore[arg-type]
 
 

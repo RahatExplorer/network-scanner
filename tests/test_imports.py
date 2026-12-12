@@ -44,8 +44,22 @@ ORDINARY_MODULES = sorted(DISCOVERED - {"netsentinel.__main__"})
 # Standard-library modules the package uses, imported up front so that patching
 # socket and threading below cannot break their own initialisation.
 STDLIB_PRELOAD = [
-    "argparse", "contextlib", "dataclasses", "datetime", "enum", "errno", "ipaddress",
-    "json", "logging", "math", "re", "socket", "threading", "time", "traceback", "typing",
+    "argparse",
+    "contextlib",
+    "dataclasses",
+    "datetime",
+    "enum",
+    "errno",
+    "ipaddress",
+    "json",
+    "logging",
+    "math",
+    "re",
+    "socket",
+    "threading",
+    "time",
+    "traceback",
+    "typing",
 ]
 
 

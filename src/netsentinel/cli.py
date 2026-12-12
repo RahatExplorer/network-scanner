@@ -52,11 +52,38 @@ _EPILOG = (
 
 _WINDOWS_DEVICE_NAMES: Final = frozenset(
     {
-        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$",
-        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "CONIN$",
+        "CONOUT$",
+        "CLOCK$",
+        "COM1",
+        "COM2",
+        "COM3",
+        "COM4",
+        "COM5",
+        "COM6",
+        "COM7",
+        "COM8",
+        "COM9",
+        "LPT1",
+        "LPT2",
+        "LPT3",
+        "LPT4",
+        "LPT5",
+        "LPT6",
+        "LPT7",
+        "LPT8",
+        "LPT9",
         # Windows also reserves COM and LPT with a superscript 1, 2 or 3.
-        "COM\u00b9", "COM\u00b2", "COM\u00b3", "LPT\u00b9", "LPT\u00b2", "LPT\u00b3",
+        "COM\u00b9",
+        "COM\u00b2",
+        "COM\u00b3",
+        "LPT\u00b9",
+        "LPT\u00b2",
+        "LPT\u00b3",
     }
 )
 
@@ -105,9 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FILE",
         help=f"write the report to FILE inside ./{REPORTS_DIR}",
     )
-    parser.add_argument(
-        "--force", action="store_true", help="overwrite an existing report file"
-    )
+    parser.add_argument("--force", action="store_true", help="overwrite an existing report file")
     parser.add_argument(
         "--show-closed", action="store_true", help="list closed ports in text output"
     )

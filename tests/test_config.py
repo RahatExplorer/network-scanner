@@ -46,9 +46,7 @@ def test_timeout_bounds_are_inclusive(value: float) -> None:
     assert ScanConfig(timeout=value).timeout == float(value)
 
 
-@pytest.mark.parametrize(
-    "value", [0, 0.049, -1, 30.0001, 1e9, math.nan, math.inf, -math.inf]
-)
+@pytest.mark.parametrize("value", [0, 0.049, -1, 30.0001, 1e9, math.nan, math.inf, -math.inf])
 def test_timeout_out_of_range_or_not_finite(value: float) -> None:
     with pytest.raises(ConfigError):
         ScanConfig(timeout=value)

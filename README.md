@@ -127,6 +127,13 @@ real sockets bound only to `127.0.0.1` and `::1` (IPv6 tests are skipped when
 `::1` is unavailable); skip them with `python -m pytest -m "not loopback"`.
 No test contacts a LAN or public address.
 
+Continuous integration (`.github/workflows/ci.yml`) runs Ruff lint, the Ruff
+format check, strict mypy and the full test suite with branch coverage on
+Linux, macOS and Windows with Python 3.13. It uses a read-only token, no
+repository secrets, actions pinned to commit SHAs, and the exact tool
+versions in `.github/ci-constraints.txt`. CI runs no scans: like the local
+suite, it uses only fakes and the loopback addresses.
+
 The original interactive script, `scanner.py`, is kept at the repository root
 as it was before Phase 1. It predates NetSentinel and has none of its
 safeguards (no validation, timeout or target policy); use `netsentinel`

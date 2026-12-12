@@ -1,0 +1,30 @@
+# Exact versions of the development tools used by CI.
+#
+# These are the versions the full suite, Ruff and strict mypy were verified
+# with locally (Python 3.13), including their dependencies, so a new tool
+# release cannot change CI results without a change in this repository.
+# Each version was checked on PyPI: published, not yanked, and with a wheel
+# for Linux x86_64, macOS arm64 and Windows amd64.
+#
+# Used only as a pip constraints file (-c); it installs nothing by itself.
+# pyproject.toml keeps the minimum versions for local development.
+
+# Tools (the "dev" extra in pyproject.toml)
+mypy==2.4.1
+pytest==9.2.0
+pytest-cov==7.1.0
+pytest-timeout==2.4.0
+ruff==0.17.7
+
+# Their dependencies
+ast_serialize==0.13.1
+colorama==0.4.6
+coverage==7.18.0
+iniconfig==2.3.1
+librt==0.17.0
+mypy_extensions==1.2.0
+packaging==26.4
+pathspec==1.1.1
+pluggy==1.7.0
+Pygments==2.21.0
+typing_extensions==4.16.0
