@@ -18,7 +18,15 @@ from pathlib import Path, PureWindowsPath
 from typing import Final, TextIO
 
 from netsentinel import __version__
-from netsentinel.config import DEFAULT_DNS_TIMEOUT, DEFAULT_TIMEOUT, REPORTS_DIR, ScanConfig
+from netsentinel.config import (
+    DEFAULT_DNS_TIMEOUT,
+    DEFAULT_RATE,
+    DEFAULT_TIMEOUT,
+    MAX_RATE,
+    MIN_RATE,
+    REPORTS_DIR,
+    ScanConfig,
+)
 from netsentinel.errors import (
     NetSentinelError,
     NoResolvableTargets,
@@ -29,7 +37,7 @@ from netsentinel.errors import (
 from netsentinel.models import ScanSummary
 from netsentinel.reporter import FORMATS, render, sanitize_ascii
 from netsentinel.service import ScanDeps, ScanInterrupted, ScanRequest, run_scan
-from netsentinel.validator import parse_dns_timeout, parse_ports, parse_timeout
+from netsentinel.validator import parse_dns_timeout, parse_ports, parse_rate, parse_timeout
 
 EXIT_OK: Final = 0
 EXIT_INTERNAL_ERROR: Final = 1
@@ -112,6 +120,15 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SEC",
         default=str(DEFAULT_DNS_TIMEOUT),
         help=f"DNS lookup deadline in seconds, 0.05-30 (default {DEFAULT_DNS_TIMEOUT:g})",
+    )
+    parser.add_argument(
+        "--rate",
+        metavar="N",
+        default=str(DEFAULT_RATE),
+        help=(
+            f"probe starts per second for the whole scan, {MIN_RATE:g}-{MAX_RATE:g} "
+            f"(default {DEFAULT_RATE:g}); the first probe starts at once"
+        ),
     )
     family = parser.add_mutually_exclusive_group()
     family.add_argument(
@@ -428,6 +445,7 @@ def main(  # noqa: PLR0911, PLR0912
             dns_timeout=parse_dns_timeout(args.dns_timeout),
             allow_public=args.allow_public,
             family=args.family,
+            rate=parse_rate(args.rate),
         )
         try:
             summary = run_scan(ScanRequest(tuple(args.targets), ports, config), deps)

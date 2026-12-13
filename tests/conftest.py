@@ -2,10 +2,15 @@
 
 No test in this suite needs the real network. The autouse guard turns any
 attempt to reach a non-loopback address into a test failure.
+
+A second autouse fixture gives the rate limiter virtual time in every test
+not marked ``loopback``: the real gate and the real single-worker pacer still
+run, but their waits advance a ``VirtualTime`` instead of sleeping.
 """
 
 import ipaddress
 import socket
+import threading
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -237,3 +242,215 @@ def fixed_now() -> Callable[[], datetime]:
         return current
 
     return now
+
+
+# --- rate-limiter time -------------------------------------------------------
+
+# Real seconds a test may block on a thread hand-off before it fails. It only
+# turns a hang into a failure; it never decides an outcome.
+REAL_LIMIT = 10.0
+
+
+class Waiter:
+    """One thread registered in ``VirtualTime.wait``."""
+
+    def __init__(self, who: int, deadline: float | None) -> None:
+        self.who = who
+        self.deadline = deadline
+        self.checks = 0
+
+
+class VirtualTime:
+    """Thread-safe virtual time for the rate limiter; implements the pacer.
+
+    * ``monotonic()`` reads virtual time.
+    * ``sleep(d)`` advances virtual time by ``d`` (used through the real
+      single-worker pacer). A sleep that would not advance time fails the
+      test, and ``interrupt_on_sleep = k`` raises ``KeyboardInterrupt`` on
+      the k-th sleep (1-based) instead, like Ctrl+C.
+    * ``wait(cond, deadline, who)`` is the threaded wait. It returns at once
+      if the deadline has passed. Otherwise it registers ``who`` (keeping
+      the record while the deadline stays the same), waits on ``cond`` for
+      one short real-time poll and returns, like a spurious wake-up: the gate
+      re-checks tickets, cancellation and virtual time after every return,
+      so a notification that coincides with a poll timeout is never lost.
+      ``checks`` counts the polls. The poll length only affects how quickly
+      a waiter notices; virtual time and the gate's state decide outcomes.
+    * ``advance``/``advance_to`` move time forward; the controller uses only
+      the internal lock, never the gate's, so it cannot deadlock a worker.
+    * ``wait_for(predicate)`` blocks the controller until the predicate on
+      this object holds.
+
+    Lock order is always the gate's condition first, then the internal lock.
+    """
+
+    POLL = 0.002
+
+    def __init__(self, start: float = 0.0) -> None:
+        self._lock = threading.Lock()
+        self._changed = threading.Condition(self._lock)
+        self._now = start
+        self.waiters: dict[int, Waiter] = {}
+        self.sleeps: list[float] = []
+        self.interrupt_on_sleep: int | None = None
+
+    def monotonic(self) -> float:
+        with self._lock:
+            return self._now
+
+    def advance(self, seconds: float) -> None:
+        with self._lock:
+            assert seconds >= 0
+            self._now += seconds
+            self._changed.notify_all()
+
+    def advance_to(self, moment: float) -> None:
+        with self._lock:
+            assert moment >= self._now, (moment, self._now)
+            self._now = moment
+            self._changed.notify_all()
+
+    def sleep(self, seconds: float) -> None:
+        with self._lock:
+            self.sleeps.append(seconds)
+            if self.interrupt_on_sleep == len(self.sleeps):
+                raise KeyboardInterrupt
+            assert seconds > 0, "the limiter slept without advancing time"
+            self._now += seconds
+            self._changed.notify_all()
+
+    def wait(self, condition: threading.Condition, deadline: float | None, who: int) -> None:
+        with self._lock:
+            if deadline is not None and deadline <= self._now:
+                return
+            record = self.waiters.get(who)
+            if record is None or record.deadline != deadline:
+                record = Waiter(who, deadline)
+                self.waiters[who] = record
+                self._changed.notify_all()
+        condition.wait(timeout=self.POLL)
+        with self._lock:
+            record.checks += 1
+            self._changed.notify_all()
+
+    def wait_for(self, predicate: Callable[["VirtualTime"], object]) -> None:
+        """Block until ``predicate(self)`` holds (evaluated under the lock)."""
+        with self._changed:
+            if not self._changed.wait_for(lambda: predicate(self), timeout=REAL_LIMIT):
+                raise AssertionError("timed out waiting for the scripted state")
+
+    def waiting(self, who: int, *, deadline: bool = False) -> bool:
+        """Whether ``who`` has waited (with a deadline, if asked). Lock held.
+
+        Records are not removed when a ticket passes the gate, so only ask
+        about tickets that have not been admitted yet.
+        """
+        record = self.waiters.get(who)
+        return record is not None and (not deadline or record.deadline is not None)
+
+
+class ProbeLock:
+    """An instrumented, non-reentrant lock for the gate's condition.
+
+    Each blocking ``acquire`` first sets ``attempting(thread name)``; if the
+    test has called ``hold(name)``, it then sets ``blocked(name)`` and waits
+    for ``permit(name)`` before taking the lock. ``Condition`` re-acquires
+    through this ``acquire`` after every wait, so wake-ups are controllable.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._guard = threading.Lock()
+        self._owner: int | None = None
+        self._attempting: dict[str, threading.Event] = {}
+        self._blocked: dict[str, threading.Event] = {}
+        self._held: dict[str, threading.Event] = {}
+
+    def attempting(self, name: str) -> threading.Event:
+        with self._guard:
+            return self._attempting.setdefault(name, threading.Event())
+
+    def blocked(self, name: str) -> threading.Event:
+        with self._guard:
+            return self._blocked.setdefault(name, threading.Event())
+
+    def hold(self, name: str) -> None:
+        with self._guard:
+            self._held[name] = threading.Event()
+
+    def permit(self, name: str) -> None:
+        with self._guard:
+            self._held.pop(name).set()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if blocking:
+            name = threading.current_thread().name
+            with self._guard:
+                permit = self._held.get(name)
+            self.attempting(name).set()
+            if permit is not None:
+                self.blocked(name).set()
+                if not permit.wait(REAL_LIMIT):
+                    raise AssertionError(f"{name} was never permitted to take the lock")
+        acquired = self._lock.acquire(blocking, timeout)
+        if acquired:
+            self._owner = threading.get_ident()
+        return acquired
+
+    def release(self) -> None:
+        self._owner = None
+        self._lock.release()
+
+    def _is_owned(self) -> bool:
+        return self._owner == threading.get_ident()
+
+    def held_by_me(self) -> bool:
+        return self._is_owned()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.release()
+
+
+class LimiterTime:
+    """The virtual times handed to scans that use the default pacer."""
+
+    def __init__(self) -> None:
+        self.instances: list[VirtualTime] = []
+
+    @property
+    def last(self) -> VirtualTime:
+        return self.instances[-1]
+
+
+@pytest.fixture(autouse=True)
+def limiter_time(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> LimiterTime:
+    """Give the rate limiter virtual time, except in ``loopback`` tests.
+
+    Only the time source changes: the scan still builds the real gate and the
+    real single-worker pacer, whose sleeps advance a fresh ``VirtualTime``.
+    """
+    from netsentinel import _ratelimit
+
+    log = LimiterTime()
+    if request.node.get_closest_marker("loopback") is None:
+
+        def virtual_pacer() -> _ratelimit._SleepPacer:
+            clock = VirtualTime()
+            log.instances.append(clock)
+            return _ratelimit._SleepPacer(monotonic=clock.monotonic, sleep=clock.sleep)
+
+        monkeypatch.setattr(_ratelimit, "default_pacer", virtual_pacer)
+    return log
+
+
+@pytest.fixture
+def virtual_time() -> type[VirtualTime]:
+    return VirtualTime
+
+
+@pytest.fixture
+def probe_lock() -> type[ProbeLock]:
+    return ProbeLock

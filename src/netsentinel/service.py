@@ -14,7 +14,9 @@ Order is a security property:
    policy before any connection is attempted, and before any -4/-6
    filtering, so an unsafe answer in the other family still refuses the
    whole invocation.
-4. The scanner connects only to the stored resolved socket addresses.
+4. The scanner connects only to the stored resolved socket addresses. Every
+   socket is created through one start gate per scan, in plan order and at
+   most ``config.rate`` creations per second (the first one at once).
 
 ``run_scan`` runs two private stages: ``_plan_scan`` (steps 1-3 plus the
 -4/-6 filter and the probe limit; it never creates a socket) builds an
@@ -29,7 +31,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from netsentinel.config import MAX_PORTS, MAX_TOTAL_PROBES, ScanConfig
+from netsentinel._ratelimit import _Pacer, new_gate
+from netsentinel.config import DEFAULT_RATE, MAX_PORTS, MAX_TOTAL_PROBES, ScanConfig
 from netsentinel.errors import (
     NoResolvableTargets,
     PortSpecError,
@@ -88,12 +91,19 @@ class ScanRequest:
 
 @dataclass(frozen=True, slots=True)
 class ScanDeps:
-    """Replaceable dependencies. ``None`` means the real implementation."""
+    """Replaceable dependencies. ``None`` means the real implementation.
+
+    ``clock`` times each probe for ``elapsed_ms``. ``pacer`` is the rate
+    limiter's separate time source (``monotonic``, ``sleep`` and ``wait``);
+    it is private to NetSentinel and meant for tests. Waiting for the rate
+    limit is never part of ``elapsed_ms``.
+    """
 
     getaddrinfo: GetAddrInfo | None = None
     socket_factory: SocketFactory | None = None
     clock: Clock | None = None
     now: Callable[[], datetime] | None = None
+    pacer: _Pacer | None = None
 
 
 class ScanInterrupted(KeyboardInterrupt):
@@ -158,6 +168,7 @@ class _ScanPlan:
     timeout: float
     total_probes: int
     skipped: tuple[SkippedAddress, ...] = ()
+    rate: float = DEFAULT_RATE
 
 
 _NETWORK_TYPES = (ipaddress.IPv4Network, ipaddress.IPv6Network)
@@ -381,17 +392,21 @@ def _plan_scan(request: ScanRequest, deps: ScanDeps) -> _ScanPlan:
         timeout=config.timeout,
         total_probes=total_probes,
         skipped=skipped,
+        rate=config.rate,
     )
 
 
 def _execute_plan(plan: _ScanPlan, deps: ScanDeps, now: Callable[[], datetime]) -> ScanSummary:
     """Step 5: connect only to the stored addresses, in plan order.
 
-    Completed results survive Ctrl+C.
+    One start gate paces every socket creation of the scan. Completed results
+    survive Ctrl+C; the gate is cancelled first, so no further socket can be
+    created.
 
     Raises:
         ScanInterrupted: Ctrl+C during scanning; carries the partial results.
     """
+    gate = new_gate(plan.rate, deps.pacer)
     results: list[ScanResult] = []
     try:
         for item in plan.items:
@@ -404,10 +419,12 @@ def _execute_plan(plan: _ScanPlan, deps: ScanDeps, now: Callable[[], datetime]) 
                 timeout=plan.timeout,
                 socket_factory=deps.socket_factory,
                 clock=deps.clock,
+                gate=gate,
             ):
                 # One at a time, so results already made survive Ctrl+C.
                 results.append(result)  # noqa: PERF402
     except KeyboardInterrupt as exc:
+        gate.cancel()
         partial = ScanSummary(
             started_at=plan.started_at,
             finished_at=now(),

@@ -18,6 +18,14 @@ DEFAULT_DNS_TIMEOUT: Final = 5.0
 MIN_DNS_TIMEOUT: Final = 0.05
 MAX_DNS_TIMEOUT: Final = 30.0
 
+# Probe starts per second, enforced at socket creation for the whole scan.
+# Burst size is one: the first probe starts at once, every later socket is
+# created at least 1/rate seconds after the previous one was created. The
+# limit cannot be switched off.
+DEFAULT_RATE: Final = 10.0
+MIN_RATE: Final = 0.1
+MAX_RATE: Final = 100.0
+
 MIN_PORT: Final = 1
 MAX_PORT: Final = 65535
 
@@ -75,6 +83,26 @@ def check_seconds(value: object, *, name: str, minimum: float, maximum: float) -
     return seconds
 
 
+def check_rate(value: object, *, minimum: float = MIN_RATE, maximum: float = MAX_RATE) -> float:
+    """Return ``value`` as a float if it is a finite probe rate within bounds.
+
+    Raises:
+        ConfigError: if the value is not a real number (``bool`` included),
+            is NaN or infinite, or lies outside ``[minimum, maximum]``.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError("rate must be a number of probes per second")
+    try:
+        rate = float(value)
+    except OverflowError:
+        raise ConfigError("rate must be a finite number of probes per second") from None
+    if not math.isfinite(rate):
+        raise ConfigError("rate must be a finite number of probes per second")
+    if not minimum <= rate <= maximum:
+        raise ConfigError(f"rate must be between {minimum:g} and {maximum:g} probes per second")
+    return rate
+
+
 @dataclass(frozen=True, slots=True)
 class ScanConfig:
     """Validated settings for one scan. An invalid instance cannot exist."""
@@ -83,6 +111,7 @@ class ScanConfig:
     dns_timeout: float = DEFAULT_DNS_TIMEOUT
     allow_public: bool = False
     family: int | None = None
+    rate: float = DEFAULT_RATE
 
     def __post_init__(self) -> None:
         timeout = check_seconds(
@@ -96,6 +125,7 @@ class ScanConfig:
         )
         object.__setattr__(self, "timeout", timeout)
         object.__setattr__(self, "dns_timeout", dns_timeout)
+        object.__setattr__(self, "rate", check_rate(self.rate))
         if not isinstance(self.allow_public, bool):
             raise ConfigError("allow_public must be a boolean")
         if self.family is not None and self.family not in SUPPORTED_FAMILIES:

@@ -22,6 +22,7 @@ from netsentinel.config import (
     MIN_IPV6_CIDR_PREFIX,
     MIN_PORT,
     MIN_TIMEOUT,
+    check_rate,
     check_seconds,
 )
 from netsentinel.errors import ConfigError, PortSpecError, TargetSpecError
@@ -150,6 +151,25 @@ def parse_dns_timeout(value: str | float) -> float:
     return parse_timeout(
         value, name="dns timeout", minimum=MIN_DNS_TIMEOUT, maximum=MAX_DNS_TIMEOUT
     )
+
+
+def parse_rate(value: str | float) -> float:
+    """Parse the probe rate in probe starts per second (0.1-100).
+
+    Text follows the same rules as ``parse_timeout``: a plain decimal number
+    such as ``10``, ``0.5`` or ``100``, optionally surrounded by ASCII spaces.
+    Signs, exponents, underscore separators, ``inf``/``nan`` and any other
+    character are rejected; zero and out-of-range values fail the bounds
+    check.
+    """
+    if isinstance(value, str):
+        text = value.strip(" ")
+        if not value.isascii() or not _DECIMAL_RE.match(text):
+            raise ConfigError(f"rate must be a number of probes per second, got {_show(value)}")
+        number: object = float(text)
+    else:
+        number = value
+    return check_rate(number)
 
 
 def _check_hostname_text(text: object) -> None:

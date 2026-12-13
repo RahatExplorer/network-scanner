@@ -23,6 +23,7 @@ PACKAGE_DIR = SRC / "netsentinel"
 
 EXPECTED_MODULES = {
     "netsentinel",
+    "netsentinel._ratelimit",
     "netsentinel.__main__",
     "netsentinel.cli",
     "netsentinel.config",
@@ -229,9 +230,19 @@ ALLOWED_IMPORTS = {
     "validator": {"errors", "config", "models"},
     "resolver": {"errors", "config", "models"},
     "safety": {"errors", "config", "models"},
-    "scanner": {"errors", "config", "models"},
+    "_ratelimit": set(),
+    "scanner": {"errors", "config", "models", "_ratelimit"},
     "reporter": {"__init__", "errors", "models"},
-    "service": {"errors", "config", "models", "validator", "resolver", "safety", "scanner"},
+    "service": {
+        "errors",
+        "config",
+        "models",
+        "validator",
+        "resolver",
+        "safety",
+        "scanner",
+        "_ratelimit",
+    },
     "cli": {"__init__", "errors", "config", "models", "validator", "reporter", "service"},
     "__main__": {"cli"},
 }
