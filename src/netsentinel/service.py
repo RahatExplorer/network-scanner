@@ -2,11 +2,18 @@
 
 Order is a security property:
 
-1. Every target is parsed (and de-duplicated) before any DNS lookup.
-2. Every hostname is resolved exactly once, for both IPv4 and IPv6.
-3. Every DNS answer of every target passes the safety policy before any
-   connection is attempted, and before any -4/-6 filtering, so an unsafe
-   answer in the other family still refuses the whole invocation.
+1. Every target is parsed (and de-duplicated) before any DNS lookup. When
+   CIDR ranges are present, the unique addresses of all ranges and literals
+   are counted without expanding anything and checked against the probe
+   limit; only then are the ranges expanded (in input order, ascending
+   within a range, first label wins).
+2. Every hostname is resolved exactly once, for both IPv4 and IPv6. Ranges
+   are never resolved.
+3. Every DNS answer of every target, and every address of every range
+   (including skipped network and broadcast addresses), passes the safety
+   policy before any connection is attempted, and before any -4/-6
+   filtering, so an unsafe answer in the other family still refuses the
+   whole invocation.
 4. The scanner connects only to the stored resolved socket addresses.
 
 ``run_scan`` runs two private stages: ``_plan_scan`` (steps 1-3 plus the
@@ -33,17 +40,26 @@ from netsentinel.errors import (
 from netsentinel.models import (
     ErrorInfo,
     HostName,
+    IPAddress,
     ResolvedAddress,
     ScanResult,
     ScanStatus,
     ScanSummary,
+    SkippedAddress,
     Target,
     TargetSpec,
 )
 from netsentinel.resolver import GetAddrInfo, resolve, resolve_literal
 from netsentinel.safety import SafetyPolicy, check_target
 from netsentinel.scanner import Clock, SocketFactory, iter_scan
-from netsentinel.validator import parse_port, parse_targets
+from netsentinel.validator import (
+    count_unique_addresses,
+    expand_network,
+    parse_port,
+    parse_targets,
+    plain_address,
+    skipped_addresses,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -97,12 +113,17 @@ def _utc_now() -> datetime:
 
 
 def _check_family(label: str, spec: TargetSpec, family: int | None) -> None:
-    if isinstance(spec, ipaddress.IPv6Address) and spec.ipv4_mapped is not None:
-        spec = spec.ipv4_mapped  # scanned over IPv4; see resolver.resolve_literal
-    if family == socket.AF_INET and isinstance(spec, ipaddress.IPv6Address):
-        raise TargetSpecError(f"{label} is an IPv6 address but -4 was given")
-    if family == socket.AF_INET6 and isinstance(spec, ipaddress.IPv4Address):
-        raise TargetSpecError(f"{label} is an IPv4 address but -6 was given")
+    if isinstance(spec, HostName):
+        return
+    if isinstance(spec, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
+        version, kind = spec.version, "range"
+    else:
+        # IPv4-mapped addresses are scanned over IPv4; see resolver.resolve_literal.
+        version, kind = plain_address(spec).version, "address"
+    if family == socket.AF_INET and version == 6:
+        raise TargetSpecError(f"{label} is an IPv6 {kind} but -4 was given")
+    if family == socket.AF_INET6 and version == 4:
+        raise TargetSpecError(f"{label} is an IPv4 {kind} but -6 was given")
 
 
 def _unresolved(label: str, error: ResolutionError) -> ScanResult:
@@ -123,9 +144,11 @@ type _Prepared = list[Target | ScanResult]
 class _ScanPlan:
     """Approved work, in scan order. Private: built only by ``_plan_scan``.
 
-    By the time a plan exists every DNS answer of every target has passed the
-    safety policy, the -4/-6 restriction has been applied and the probe limit
-    has been checked. ``_execute_plan`` only connects to the stored socket
+    By the time a plan exists every DNS answer of every target and every
+    address of every CIDR range has passed the safety policy, the -4/-6
+    restriction has been applied and the probe limit has been checked.
+    ``skipped`` lists the network and broadcast addresses left out of IPv4
+    ranges, for reporting only. ``_execute_plan`` only connects to the stored socket
     addresses; it never resolves, re-checks or widens anything.
     """
 
@@ -134,6 +157,30 @@ class _ScanPlan:
     ports: tuple[int, ...]
     timeout: float
     total_probes: int
+    skipped: tuple[SkippedAddress, ...] = ()
+
+
+_NETWORK_TYPES = (ipaddress.IPv4Network, ipaddress.IPv6Network)
+
+
+@dataclass(frozen=True, slots=True)
+class _Entry:
+    """One parsed target after range expansion, in input order.
+
+    For a CIDR range, ``addresses`` holds what it scans (after skipped
+    addresses and addresses already taken by an earlier target are removed;
+    it may be empty) and ``candidates`` holds every address of the range,
+    all of which the safety policy must pass.
+    """
+
+    label: str
+    spec: TargetSpec
+    addresses: tuple[IPAddress, ...] = ()
+    candidates: tuple[IPAddress, ...] = ()
+
+
+type _SafetyChecks = list[tuple[str, tuple[IPAddress, ...]]]
+"""(label, addresses) for every target with addresses, in input order."""
 
 
 def _now_function(deps: ScanDeps) -> Callable[[], datetime]:
@@ -154,17 +201,79 @@ def _parse_specs(
     return specs
 
 
+def _check_fixed_probes(specs: tuple[tuple[str, TargetSpec], ...], ports: tuple[int, ...]) -> None:
+    """The probe limit for literal addresses and CIDR ranges, before expansion.
+
+    Their unique addresses are counted arithmetically, so an oversized
+    request is refused before any range is expanded and before any lookup.
+
+    Raises:
+        ValidationError: the scan would need more than ``MAX_TOTAL_PROBES``.
+    """
+    fixed = [spec for _label, spec in specs if not isinstance(spec, HostName)]
+    probes = count_unique_addresses(fixed) * len(ports)
+    if probes > MAX_TOTAL_PROBES:
+        at_least = "at least " if len(fixed) < len(specs) else ""
+        raise ValidationError(
+            f"scan would need {at_least}{probes} probes; the maximum is {MAX_TOTAL_PROBES}"
+        )
+
+
+def _expand_specs(
+    specs: tuple[tuple[str, TargetSpec], ...], ports: tuple[int, ...]
+) -> tuple[tuple[_Entry, ...], tuple[SkippedAddress, ...]]:
+    """Step 1, continued: check the limit, then expand CIDR ranges in input order.
+
+    Without ranges the targets pass through unchanged. With ranges, an
+    address already taken by an earlier literal or range is not scanned
+    again (the first label wins); hostnames are never merged with them.
+    """
+    if not any(isinstance(spec, _NETWORK_TYPES) for _label, spec in specs):
+        return tuple(_Entry(label, spec) for label, spec in specs), ()
+    _check_fixed_probes(specs, ports)
+    seen: set[IPAddress] = set()
+    entries: list[_Entry] = []
+    skipped: list[SkippedAddress] = []
+    for label, spec in specs:
+        if isinstance(spec, HostName):
+            entries.append(_Entry(label, spec))
+        elif isinstance(spec, _NETWORK_TYPES):
+            kept = tuple(ip for ip in expand_network(spec) if ip not in seen)
+            seen.update(kept)
+            skipped.extend(
+                SkippedAddress(target=label, address=str(ip), reason=reason)
+                for ip, reason in zip(
+                    skipped_addresses(spec), ("network", "broadcast"), strict=False
+                )
+            )
+            if not kept:
+                _log.debug("%s adds no addresses not already given", label)
+            entries.append(_Entry(label, spec, addresses=kept, candidates=tuple(spec)))
+        elif plain_address(spec) in seen:
+            _log.debug("%s is already covered by an earlier range", label)
+        else:
+            seen.add(plain_address(spec))
+            entries.append(_Entry(label, spec))
+    return tuple(entries), tuple(skipped)
+
+
 def _resolve_specs(
-    specs: tuple[tuple[str, TargetSpec], ...], config: ScanConfig, deps: ScanDeps
-) -> tuple[_Prepared, list[ResolutionError]]:
+    entries: tuple[_Entry, ...], config: ScanConfig, deps: ScanDeps
+) -> tuple[_Prepared, list[ResolutionError], _SafetyChecks]:
     """Step 2: resolve each hostname once, asking for every address family.
+
+    CIDR ranges and literal addresses are never resolved. Also returns what
+    the safety policy must check: every answer of every resolved target and
+    every address of every range, even a range with nothing left to scan.
 
     Raises:
         NoResolvableTargets: no target has an address.
     """
     prepared: _Prepared = []
     failures: list[ResolutionError] = []
-    for label, spec in specs:
+    checks: _SafetyChecks = []
+    for entry in entries:
+        label, spec = entry.label, entry.spec
         if isinstance(spec, HostName):
             try:
                 addresses: tuple[ResolvedAddress, ...] = resolve(
@@ -175,24 +284,34 @@ def _resolve_specs(
                 failures.append(exc)
                 prepared.append(_unresolved(label, exc))
                 continue
+        elif isinstance(spec, _NETWORK_TYPES):
+            checks.append((label, entry.candidates))
+            if entry.addresses:
+                prepared.append(
+                    Target(label=label, addresses=tuple(map(resolve_literal, entry.addresses)))
+                )
+            continue
         else:
             addresses = (resolve_literal(spec),)
         prepared.append(Target(label=label, addresses=addresses))
+        checks.append((label, tuple(address.ip for address in addresses)))
 
     if not _has_targets(prepared):
         raise NoResolvableTargets(tuple(failures))
-    return prepared, failures
+    return prepared, failures, checks
 
 
-def _approve(prepared: _Prepared, policy: SafetyPolicy) -> None:
+def _approve(checks: _SafetyChecks, policy: SafetyPolicy) -> None:
     """Step 3: every answer of every target must pass, before any filtering.
+
+    A CIDR range is checked as one target with every address in it,
+    including its skipped network and broadcast addresses.
 
     Raises:
         SafetyViolation: for the first target with a refused answer.
     """
-    for item in prepared:
-        if isinstance(item, Target):
-            check_target(item.label, (address.ip for address in item.addresses), policy)
+    for label, addresses in checks:
+        check_target(label, addresses, policy)
 
 
 def _filter_family(
@@ -250,8 +369,9 @@ def _plan_scan(request: ScanRequest, deps: ScanDeps) -> _ScanPlan:
     config = request.config
     started_at = _now_function(deps)()
     specs = _parse_specs(request.targets, config.family)
-    prepared, failures = _resolve_specs(specs, config, deps)
-    _approve(prepared, SafetyPolicy(allow_public=config.allow_public))
+    entries, skipped = _expand_specs(specs, request.ports)
+    prepared, failures, checks = _resolve_specs(entries, config, deps)
+    _approve(checks, SafetyPolicy(allow_public=config.allow_public))
     prepared = _filter_family(prepared, failures, config.family)
     total_probes = _count_probes(prepared, request.ports)
     return _ScanPlan(
@@ -260,6 +380,7 @@ def _plan_scan(request: ScanRequest, deps: ScanDeps) -> _ScanPlan:
         ports=request.ports,
         timeout=config.timeout,
         total_probes=total_probes,
+        skipped=skipped,
     )
 
 
@@ -292,10 +413,16 @@ def _execute_plan(plan: _ScanPlan, deps: ScanDeps, now: Callable[[], datetime]) 
             finished_at=now(),
             results=tuple(results),
             interrupted=True,
+            skipped=plan.skipped,
         )
         raise ScanInterrupted(partial) from exc
 
-    return ScanSummary(started_at=plan.started_at, finished_at=now(), results=tuple(results))
+    return ScanSummary(
+        started_at=plan.started_at,
+        finished_at=now(),
+        results=tuple(results),
+        skipped=plan.skipped,
+    )
 
 
 def run_scan(request: ScanRequest, deps: ScanDeps | None = None) -> ScanSummary:
@@ -307,7 +434,8 @@ def run_scan(request: ScanRequest, deps: ScanDeps | None = None) -> ScanSummary:
     Raises:
         ValidationError: invalid targets, family mismatch or too many probes.
         NoResolvableTargets: no target has an address to scan.
-        SafetyViolation: any DNS answer of any target was refused.
+        SafetyViolation: any DNS answer of any target, or any address of any
+            CIDR range, was refused.
         ScanInterrupted: Ctrl+C during scanning; carries the partial results.
     """
     deps = deps if deps is not None else ScanDeps()

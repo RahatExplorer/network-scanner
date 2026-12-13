@@ -48,6 +48,18 @@ netsentinel [-h] [--version] -p PORTS [--timeout SEC]
   dual-stack `localhost` with `-p 1-1024` needs `-4` or `-6`. Only digits,
   commas, hyphens and spaces are accepted: leading zeros (`080`), tabs and
   other control characters are rejected.
+- A target may be a CIDR range: IPv4 `/22` or longer, IPv6 `/118` or longer
+  (at most 1,024 addresses each), such as `10.0.0.0/30` or `fd00::/120`.
+  The prefix must be plain decimal (no netmask form), the range must not
+  have host bits set (`10.0.0.1/24` is refused), and IPv4-mapped IPv6
+  ranges are refused. IPv4 ranges of `/30` and wider skip their network and
+  broadcast addresses, which are listed on stderr (not in the report);
+  `/31`, `/32` and IPv6 ranges (including the all-zeros address) keep every
+  address. Ranges are never resolved, and every address in a range,
+  including skipped ones, must pass the safety policy. An address named by
+  more than one range or literal is scanned once, under the first target
+  that names it. With ranges, the 1,024-probe limit counts unique addresses
+  and is checked before any range is expanded or any name is looked up.
 - `--timeout` is the per-connection timeout (default 3 s, range 0.05-30 s).
 - `--dns-timeout` bounds hostname resolution (default 5 s, range 0.05-30 s).
 - Both timeouts take plain decimal numbers only, such as `2`, `0.5` or `30`
@@ -112,8 +124,8 @@ behaviour:
 Exit codes: `0` scan completed, `1` internal error, `2` usage or validation
 error, `3` safety refusal, `4` no target could be resolved, `130` interrupted.
 
-Phase 1 scans sequentially. CIDR ranges, concurrency, rate limiting and CSV
-output are planned for later phases.
+Scans run sequentially. Concurrency, rate limiting and CSV output are
+planned for later phases.
 
 ## Development
 

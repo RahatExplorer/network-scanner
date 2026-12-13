@@ -285,10 +285,16 @@ def test_zone_identifiers_rejected(text: str) -> None:
         parse_target(text)
 
 
-@pytest.mark.parametrize("text", ["10.0.0.0/8", "::/0", "127.0.0.1/32"])
-def test_cidr_rejected(text: str) -> None:
-    with pytest.raises(TargetSpecError, match="CIDR"):
+@pytest.mark.parametrize("text", ["10.0.0.0/8", "::/0"])
+def test_oversized_cidr_rejected(text: str) -> None:
+    # Phase 3 P1.1: CIDR ranges are accepted, but only up to /22 (IPv4) and
+    # /118 (IPv6); these are still refused.
+    with pytest.raises(TargetSpecError, match=r"CIDR range .* is too large"):
         parse_target(text)
+
+
+def test_single_host_cidr_accepted() -> None:
+    assert parse_target("127.0.0.1/32") == ipaddress.IPv4Network("127.0.0.1/32")
 
 
 @pytest.mark.parametrize("text", ["[::1]", "[::1", "::1]"])

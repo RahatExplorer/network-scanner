@@ -33,6 +33,11 @@ MAX_TARGET_LENGTH: Final = 255
 # Upper bound on (address, port) probes per invocation.
 MAX_TOTAL_PROBES: Final = 1024
 
+# Shortest CIDR prefix accepted for a target range: at most 1024 addresses
+# per range. Ranges are also bounded together, by MAX_TOTAL_PROBES.
+MIN_IPV4_CIDR_PREFIX: Final = 22
+MIN_IPV6_CIDR_PREFIX: Final = 118
+
 # Reports may only be written inside this directory, relative to the current
 # working directory.
 REPORTS_DIR: Final = "reports"

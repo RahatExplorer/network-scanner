@@ -23,7 +23,7 @@ class PortSpecError(ValidationError):
 
 
 class TargetSpecError(ValidationError):
-    """A target (IP address or hostname) is invalid or unsupported."""
+    """A target (IP address, CIDR range or hostname) is invalid or unsupported."""
 
 
 class ConfigError(ValidationError):

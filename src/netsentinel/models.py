@@ -32,7 +32,9 @@ class HostName:
         return self.name
 
 
-type TargetSpec = IPAddress | HostName
+type IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+type TargetSpec = IPAddress | HostName | IPNetwork
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,13 +126,27 @@ class ScanResult:
 
 
 @dataclass(frozen=True, slots=True)
+class SkippedAddress:
+    """A network or broadcast address left out of an IPv4 CIDR range."""
+
+    target: str
+    address: str
+    reason: str  # "network" or "broadcast"
+
+
+@dataclass(frozen=True, slots=True)
 class ScanSummary:
-    """All results of one run, in target, address and port order."""
+    """All results of one run, in target, address and port order.
+
+    ``skipped`` lists the network and broadcast addresses left out of IPv4
+    CIDR ranges. It is reported on stderr only, never in the report itself.
+    """
 
     started_at: datetime
     finished_at: datetime
     results: tuple[ScanResult, ...]
     interrupted: bool = False
+    skipped: tuple[SkippedAddress, ...] = ()
 
     def counts(self) -> dict[ScanStatus, int]:
         totals = dict.fromkeys(ScanStatus, 0)
