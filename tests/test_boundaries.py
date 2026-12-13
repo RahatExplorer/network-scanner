@@ -361,27 +361,30 @@ def test_exhausted_capacity_leaves_literals_scannable_and_cli_exits_4(
 # --- CIDR input ------------------------------------------------------------
 
 
+# Phase 3 P1.1 accepts CIDR ranges of /22 or longer (IPv4) and /118 or longer
+# (IPv6). Every input below is still invalid and still refused; the two
+# single-host ranges this section used to refuse are now scanned (see the
+# acceptance tests after it).
 @pytest.mark.parametrize(
-    "text",
+    ("text", "reason"),
     [
-        "10.0.0.0/8",
-        "10.0.0.1/32",
-        "10.0.0.0/0",
-        "127.0.0.1/31",
-        "::1/128",
-        "fd00::/7",
-        "fd00::1/64",
-        "localhost/24",
-        "/24",
+        ("10.0.0.0/8", "too large"),
+        ("10.0.0.0/0", "host bits set"),  # host bits are checked before the size
+        ("127.0.0.1/31", "host bits set"),
+        ("fd00::/7", "host bits set"),
+        ("fd00::1/64", "host bits set"),
+        ("localhost/24", "is not an IP address"),
+        ("/24", "expected ADDRESS/PREFIX"),
     ],
 )
-def test_cidr_input_is_rejected(text: str) -> None:
-    with pytest.raises(TargetSpecError, match="CIDR"):
+def test_invalid_cidr_input_is_rejected(text: str, reason: str) -> None:
+    with pytest.raises(TargetSpecError, match="CIDR") as info:
         parse_target(text)
+    assert reason in str(info.value)
 
 
-@pytest.mark.parametrize("text", ["10.0.0.1/32", "::1/128"])
-def test_cli_single_host_cidr_exits_2_without_dns_or_network(
+@pytest.mark.parametrize("text", ["10.0.0.1/24", "fd00::/117", "localhost/24", "10.0.0.0/024"])
+def test_cli_invalid_cidr_exits_2_without_dns_or_network(
     fake_dns: Callable[..., Any],
     fake_network: Callable[..., Any],
     fixed_now: Any,
@@ -393,6 +396,24 @@ def test_cli_single_host_cidr_exits_2_without_dns_or_network(
     assert "CIDR" in err
     assert dns.calls == []
     assert net.connects == []
+
+
+@pytest.mark.parametrize(
+    ("text", "address"), [("10.0.0.1/32", "10.0.0.1"), ("fd00::1/128", "fd00::1")]
+)
+def test_cli_single_host_cidr_scans_exactly_that_address_without_dns(
+    fake_dns: Callable[..., Any],
+    fake_network: Callable[..., Any],
+    fixed_now: Any,
+    text: str,
+    address: str,
+) -> None:
+    dns, net = fake_dns(), fake_network()
+    code, err = _cli(["-p", "80", text], dns, net, fixed_now)
+    assert code == 0, err
+    assert dns.calls == []
+    assert net.endpoints == [(address, 80)]
+    assert "skipped" not in err
 
 
 # --- scoped addresses ------------------------------------------------------

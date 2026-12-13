@@ -7,7 +7,7 @@ The safety decision is made later, on resolved addresses, by ``safety``.
 import ipaddress
 import re
 import stringprep
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 
 from netsentinel.config import (
     MAX_DNS_TIMEOUT,
@@ -18,14 +18,22 @@ from netsentinel.config import (
     MAX_TARGETS,
     MAX_TIMEOUT,
     MIN_DNS_TIMEOUT,
+    MIN_IPV4_CIDR_PREFIX,
+    MIN_IPV6_CIDR_PREFIX,
     MIN_PORT,
     MIN_TIMEOUT,
     check_seconds,
 )
 from netsentinel.errors import ConfigError, PortSpecError, TargetSpecError
-from netsentinel.models import HostName, TargetSpec
+from netsentinel.models import HostName, IPAddress, IPNetwork, TargetSpec
 
 _MAX_HOSTNAME_LENGTH = 253
+# A CIDR prefix length: plain ASCII decimal, no sign and no leading zeros.
+# Netmask (/255.255.255.0) and hostmask (/0.0.0.255) forms are rejected.
+_PREFIX_RE = re.compile(r"(?:0|[1-9][0-9]{0,2})\Z")
+# IPv4 ranges up to this prefix length lose their network and broadcast
+# addresses; /31 (RFC 3021) and /32 keep every address.
+_IPV4_LAST_SKIPPING_PREFIX = 30
 _LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 # Labels that a permissive resolver could read as part of a numeric address,
 # such as "127.1", "2130706433" or "0x7f.1".
@@ -225,24 +233,8 @@ def _check_a_labels(labels: Sequence[str], text: str) -> None:
             ) from None
 
 
-def target_key(spec: TargetSpec) -> tuple[str, str]:
-    """Return the normalised identity of a target, used to detect duplicates.
-
-    Hostnames compare without their trailing dot; IPv4-mapped IPv6 addresses
-    compare as the IPv4 address they carry.
-    """
-    if isinstance(spec, HostName):
-        return ("host", spec.name.rstrip("."))
-    if isinstance(spec, ipaddress.IPv6Address) and spec.ipv4_mapped is not None:
-        return ("ip", str(spec.ipv4_mapped))
-    return ("ip", str(spec))
-
-
-def parse_target(text: str) -> TargetSpec:
-    """Parse one target: an IPv4 address, an IPv6 address or a hostname.
-
-    CIDR ranges and IPv6 zone identifiers are rejected in this version.
-    """
+def _check_target_text(text: object) -> None:
+    """Apply the input checks shared by ``parse_target`` and ``parse_network``."""
     if not isinstance(text, str):
         raise TargetSpecError("target must be a string")
     if not text:
@@ -253,8 +245,153 @@ def parse_target(text: str) -> TargetSpec:
         raise TargetSpecError(f"target {_show(text)} contains whitespace or control characters")
     if "%" in text:
         raise TargetSpecError(f"IPv6 zone identifiers are not supported: {_show(text)}")
+
+
+def parse_network(text: str) -> IPNetwork:
+    """Parse a CIDR range such as ``10.0.0.0/30`` or ``fd00::/120``.
+
+    The prefix length must be plain decimal; netmask and hostmask forms are
+    rejected. The range must not have host bits set (``10.0.0.1/24`` is
+    rejected), must be at least /22 for IPv4 or /118 for IPv6 (at most 1024
+    addresses), and must not be an IPv4-mapped IPv6 range. The size is
+    checked arithmetically; nothing is expanded here.
+
+    Direct calls get the same input checks as ``parse_target`` (type, length,
+    whitespace and control characters, IPv6 zone identifiers).
+    """
+    _check_target_text(text)
+    address_text, _, prefix_text = text.partition("/")
+    if not address_text or not prefix_text or "/" in prefix_text:
+        raise TargetSpecError(f"invalid CIDR range {_show(text)}: expected ADDRESS/PREFIX")
+    if not _PREFIX_RE.match(prefix_text):
+        raise TargetSpecError(
+            f"invalid CIDR range {_show(text)}: the prefix length must be a plain "
+            "decimal number such as /24"
+        )
+    if address_text.startswith("[") or address_text.endswith("]"):
+        raise TargetSpecError(f"invalid CIDR range {_show(text)}: remove the brackets")
+    try:
+        address = ipaddress.ip_address(address_text)
+    except ValueError:
+        raise TargetSpecError(
+            f"invalid CIDR range {_show(text)}: {_show(address_text)} is not an IP address"
+        ) from None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        raise TargetSpecError(
+            f"IPv4-mapped IPv6 CIDR ranges are not supported: {_show(text)}; use the IPv4 range"
+        )
+    prefix = int(prefix_text)
+    if prefix > address.max_prefixlen:
+        raise TargetSpecError(
+            f"invalid CIDR range {_show(text)}: the prefix length must be 0-{address.max_prefixlen}"
+        )
+    network_text = f"{address}/{prefix}"
+    try:
+        network = ipaddress.ip_network(network_text, strict=True)
+    except ValueError:
+        suggestion = ipaddress.ip_network(network_text, strict=False)
+        raise TargetSpecError(
+            f"CIDR range {_show(text)} has host bits set; did you mean {suggestion}?"
+        ) from None
+    minimum = MIN_IPV4_CIDR_PREFIX if network.version == 4 else MIN_IPV6_CIDR_PREFIX
+    if prefix < minimum:
+        raise TargetSpecError(
+            f"CIDR range {_show(text)} is too large: IPv{network.version} ranges must be "
+            f"/{minimum} or longer"
+        )
+    return network
+
+
+def skipped_addresses(network: IPNetwork) -> tuple[IPAddress, ...]:
+    """Return the addresses of ``network`` that are never scanned.
+
+    IPv4 ranges of /30 and wider lose their network and broadcast addresses.
+    /31 and /32 ranges, and all IPv6 ranges (which have no broadcast address;
+    the all-zeros address is kept), keep every address.
+    """
+    if isinstance(network, ipaddress.IPv4Network) and (
+        network.prefixlen <= _IPV4_LAST_SKIPPING_PREFIX
+    ):
+        return (network.network_address, network.broadcast_address)
+    return ()
+
+
+def expand_network(network: IPNetwork) -> Iterator[IPAddress]:
+    """Yield the addresses of ``network`` to scan, in ascending order."""
+    skipped = skipped_addresses(network)
+    for address in network:
+        if address not in skipped:
+            yield address
+
+
+def plain_address(ip: IPAddress) -> IPAddress:
+    """Return an IPv4-mapped IPv6 address as the IPv4 address it carries."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def count_unique_addresses(specs: Iterable[IPAddress | IPNetwork]) -> int:
+    """Count the distinct addresses that ``specs`` scan, without expanding them.
+
+    IPv4 and IPv6 are collapsed separately (``collapse_addresses`` cannot mix
+    versions); literals count as single-address networks. Each skipped
+    network or broadcast address is then subtracted, unless a literal or
+    another range that does not skip it still includes it.
+    """
+    networks: list[IPNetwork] = []
+    literals: set[IPAddress] = set()
+    v4: list[ipaddress.IPv4Network] = []
+    v6: list[ipaddress.IPv6Network] = []
+    for spec in specs:
+        if isinstance(spec, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
+            networks.append(spec)
+            member: IPNetwork = spec
+        else:
+            ip = plain_address(spec)
+            literals.add(ip)
+            member = ipaddress.ip_network(ip)
+        if isinstance(member, ipaddress.IPv4Network):
+            v4.append(member)
+        else:
+            v6.append(member)
+    union = sum(n.num_addresses for n in ipaddress.collapse_addresses(v4)) + sum(
+        n.num_addresses for n in ipaddress.collapse_addresses(v6)
+    )
+    candidates = {address for network in networks for address in skipped_addresses(network)}
+    uncovered = sum(
+        1
+        for address in candidates
+        if address not in literals
+        and not any(
+            address in network and address not in skipped_addresses(network) for network in networks
+        )
+    )
+    return union - uncovered
+
+
+def target_key(spec: TargetSpec) -> tuple[str, str]:
+    """Return the normalised identity of a target, used to detect duplicates.
+
+    Hostnames compare without their trailing dot; IPv4-mapped IPv6 addresses
+    compare as the IPv4 address they carry; CIDR ranges compare by network.
+    """
+    if isinstance(spec, HostName):
+        return ("host", spec.name.rstrip("."))
+    if isinstance(spec, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
+        return ("net", str(spec))
+    return ("ip", str(plain_address(spec)))
+
+
+def parse_target(text: str) -> TargetSpec:
+    """Parse one target: an IPv4 or IPv6 address, a CIDR range or a hostname.
+
+    IPv6 zone identifiers are rejected. CIDR ranges are parsed by
+    ``parse_network``.
+    """
+    _check_target_text(text)
     if "/" in text:
-        raise TargetSpecError(f"CIDR ranges are not supported in this version: {_show(text)}")
+        return parse_network(text)
     if text.startswith("[") or text.endswith("]"):
         raise TargetSpecError(f"remove the brackets around IPv6 address {_show(text)}")
     try:

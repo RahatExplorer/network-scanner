@@ -186,6 +186,37 @@ def test_cli_end_to_end_over_loopback(
     assert data["interrupted"] is False
 
 
+CIDR_PREFIXES = {socket.AF_INET: 32, socket.AF_INET6: 128}
+
+
+@P
+def test_single_host_cidr_range_over_loopback(
+    family: int, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A one-address range (127.0.0.1/32 or ::1/128) scans just that address.
+
+    Only single-host ranges are used: other 127.0.0.0/8 addresses are not
+    configured by default on macOS.
+    """
+    monkeypatch.chdir(tmp_path)
+    target = f"{LOOPBACKS[family]}/{CIDR_PREFIXES[family]}"
+    with _port(family, listen=True) as open_port, _closed_port(family) as closed:
+        out, err = io.StringIO(), io.StringIO()
+        code = cli.main(
+            ["-p", f"{open_port},{closed}", "--timeout", "5", "--format", "json", target],
+            stdout=out,
+            stderr=err,
+        )
+    assert code == 0, err.getvalue()
+    assert err.getvalue() == ""  # nothing skipped in a single-host range
+    data = json.loads(out.getvalue())
+    assert {(r["target"], r["address"]) for r in data["results"]} == {(target, LOOPBACKS[family])}
+    assert {r["port"]: r["status"] for r in data["results"]} == {
+        open_port: "open",
+        closed: "closed",
+    }
+
+
 def test_localhost_with_ipv4_flag_scans_only_127_0_0_1() -> None:
     with _port(socket.AF_INET, listen=True) as port:
         out, err = io.StringIO(), io.StringIO()

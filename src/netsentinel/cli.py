@@ -139,7 +139,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-v", "--verbose", action="count", default=0, help="show diagnostic details"
     )
-    parser.add_argument("targets", nargs="+", metavar="TARGET", help="IP address or hostname")
+    parser.add_argument(
+        "targets",
+        nargs="+",
+        metavar="TARGET",
+        help="IP address, CIDR range (IPv4 /22 or longer, IPv6 /118 or longer) or hostname",
+    )
     return parser
 
 
@@ -358,12 +363,25 @@ def _write_report(raw: str, text: str, *, reports_dir: Path, force: bool) -> Pat
     return path
 
 
+def _report_skipped(summary: ScanSummary, err: TextIO) -> None:
+    """Name the network and broadcast addresses left out of IPv4 ranges.
+
+    Written to stderr only; the report itself is unchanged.
+    """
+    skipped: dict[str, list[str]] = {}
+    for item in summary.skipped:
+        skipped.setdefault(item.target, []).append(f"{item.reason} address {item.address}")
+    for target, parts in skipped.items():
+        err.write(f"{PROG}: {sanitize_ascii(target)}: skipped {' and '.join(parts)}\n")
+
+
 def _emit(
     summary: ScanSummary,
     args: argparse.Namespace,
     out: TextIO,
     err: TextIO,
 ) -> None:
+    _report_skipped(summary, err)
     report = render(summary, args.format, show_closed=args.show_closed)
     if args.output is None:
         out.write(report)
