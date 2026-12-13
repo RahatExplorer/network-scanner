@@ -3,6 +3,9 @@
 The scanner receives already-resolved, already-approved addresses. It never
 resolves names, never applies policy and never prints. Only ``OSError`` is
 caught; ``KeyboardInterrupt``, ``SystemExit`` and programming errors propagate.
+
+When ``iter_scan`` is given a start gate, every socket is created through it,
+so probe starts follow plan order and the scan's rate limit.
 """
 
 import errno
@@ -11,6 +14,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
+from netsentinel._ratelimit import _StartGate
 from netsentinel.models import ErrorInfo, ResolvedAddress, ScanResult, ScanStatus, Target
 
 type SocketFactory = Callable[[int, int], Any]
@@ -46,12 +50,50 @@ def probe_port(
     clock: Clock | None = None,
 ) -> ScanResult:
     """Attempt one TCP connection and classify the outcome."""
+    result = _probe(
+        label, address, port, timeout=timeout, socket_factory=socket_factory, clock=clock, gate=None
+    )
+    assert result is not None  # noqa: S101 - without a gate a probe always starts
+    return result
+
+
+def _probe(
+    label: str,
+    address: ResolvedAddress,
+    port: int,
+    *,
+    timeout: float,
+    socket_factory: SocketFactory | None,
+    clock: Clock | None,
+    gate: _StartGate | None,
+) -> ScanResult | None:
+    """Probe one port, creating its socket through ``gate`` if there is one.
+
+    Returns ``None`` only when the gate was cancelled before this probe's
+    socket was created: the probe never started. The elapsed-time clock is
+    read exactly twice per started probe, and the first read happens inside
+    the gate, so time spent waiting for the rate limit is not counted.
+    """
     factory = socket_factory if socket_factory is not None else socket.socket
     now = clock if clock is not None else time.monotonic
-    started = now()
+    started = 0.0
+
+    def on_start() -> None:
+        nonlocal started
+        started = now()
+
+    def create() -> Any:
+        return factory(address.family, socket.SOCK_STREAM)
+
     error: ErrorInfo | None = None
     try:
-        sock = factory(address.family, socket.SOCK_STREAM)
+        if gate is None:
+            on_start()
+            sock = create()
+        else:
+            sock = gate.open(gate.issue(), create, on_start)
+            if sock is None:
+                return None
     except OSError as exc:
         status, error = ScanStatus.ERROR, ErrorInfo.from_exception(exc)
     else:
@@ -81,23 +123,31 @@ def iter_scan(
     timeout: float,
     socket_factory: SocketFactory | None = None,
     clock: Clock | None = None,
+    gate: _StartGate | None = None,
 ) -> Iterator[ScanResult]:
     """Yield the result of each probe as soon as it completes, one at a time.
 
     Because results are yielded, a caller keeps every completed result even if
-    ``KeyboardInterrupt`` interrupts a later probe.
+    ``KeyboardInterrupt`` interrupts a later probe. With a ``gate`` (private to
+    NetSentinel), each probe takes the next ticket and creates its socket
+    through the gate; once the gate is cancelled, iteration stops without
+    creating another socket.
     """
     for target in targets:
         for address in target.addresses:
             for port in ports:
-                yield probe_port(
+                result = _probe(
                     target.label,
                     address,
                     port,
                     timeout=timeout,
                     socket_factory=socket_factory,
                     clock=clock,
+                    gate=gate,
                 )
+                if result is None:
+                    return
+                yield result
 
 
 def scan(

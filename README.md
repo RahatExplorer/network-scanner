@@ -38,7 +38,7 @@ python -m netsentinel --help
 
 ```text
 netsentinel [-h] [--version] -p PORTS [--timeout SEC]
-            [--dns-timeout SEC] [-4 | -6] [--allow-public]
+            [--dns-timeout SEC] [--rate N] [-4 | -6] [--allow-public]
             [--format {text,json}] [-o FILE] [--force] [--show-closed]
             [-v] TARGET [TARGET ...]
 ```
@@ -62,10 +62,17 @@ netsentinel [-h] [--version] -p PORTS [--timeout SEC]
   and is checked before any range is expanded or any name is looked up.
 - `--timeout` is the per-connection timeout (default 3 s, range 0.05-30 s).
 - `--dns-timeout` bounds hostname resolution (default 5 s, range 0.05-30 s).
-- Both timeouts take plain decimal numbers only, such as `2`, `0.5` or `30`
-  (surrounding spaces are ignored). Signs (`+2`), exponents (`1e1`),
-  underscores (`1_0`), tabs, line breaks and non-ASCII whitespace are
-  rejected.
+- `--rate` limits how many probes start per second across the whole scan
+  (default 10, range 0.1-100; it cannot be switched off). The first probe
+  starts at once; each later probe's socket is created at least `1/N`
+  seconds after the previous socket was created. The limit applies when the
+  socket is created; the operating system decides exactly when the
+  connection packet leaves. Time spent waiting for the limit is not part of
+  a probe's `elapsed_ms`.
+- Both timeouts and `--rate` take plain decimal numbers only, such as `2`,
+  `0.5` or `30` (surrounding spaces are ignored). Signs (`+2`), exponents
+  (`1e1`), underscores (`1_0`), `inf`, `nan`, tabs, line breaks and
+  non-ASCII whitespace are rejected.
 - Hostnames are resolved once; every unique address is scanned, and the
   scanner connects only to those resolved addresses.
 - Every IPv4 and IPv6 answer is checked against the safety policy *before*
@@ -124,7 +131,7 @@ behaviour:
 Exit codes: `0` scan completed, `1` internal error, `2` usage or validation
 error, `3` safety refusal, `4` no target could be resolved, `130` interrupted.
 
-Scans run sequentially. Concurrency, rate limiting and CSV output are
+Scans run sequentially, one probe at a time. Concurrency and CSV output are
 planned for later phases.
 
 ## Development
