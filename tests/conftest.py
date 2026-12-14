@@ -349,6 +349,31 @@ class VirtualTime:
         return record is not None and (not deadline or record.deadline is not None)
 
 
+class AutoThreadedTime(VirtualTime):
+    """Virtual time for whole multi-worker scans.
+
+    A rate wait (with a deadline) moves virtual time straight to the deadline
+    and returns; only the gate's head ticket ever waits with a deadline, and
+    it does so holding the gate, so creation times are exact and repeatable.
+    A wait for one's turn (no deadline) is one short real ``cond.wait`` that
+    then returns, like a spurious wake-up; the gate re-checks its state.
+    """
+
+    def __init__(self, start: float = 0.0) -> None:
+        super().__init__(start)
+        self.jumps: list[float] = []
+
+    def wait(self, condition: threading.Condition, deadline: float | None, who: int) -> None:
+        if deadline is None:
+            condition.wait(timeout=self.POLL)
+            return
+        with self._lock:
+            if deadline > self._now:
+                self.jumps.append(deadline - self._now)
+                self._now = deadline
+                self._changed.notify_all()
+
+
 class ProbeLock:
     """An instrumented, non-reentrant lock for the gate's condition.
 
@@ -429,8 +454,9 @@ class LimiterTime:
 def limiter_time(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> LimiterTime:
     """Give the rate limiter virtual time, except in ``loopback`` tests.
 
-    Only the time source changes: the scan still builds the real gate and the
-    real single-worker pacer, whose sleeps advance a fresh ``VirtualTime``.
+    Only the time source changes: the scan still builds the real gate. One
+    worker gets the real single-worker pacer, whose sleeps advance a fresh
+    ``VirtualTime``; several workers get a fresh ``AutoThreadedTime``.
     """
     from netsentinel import _ratelimit
 
@@ -442,7 +468,13 @@ def limiter_time(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
             log.instances.append(clock)
             return _ratelimit._SleepPacer(monotonic=clock.monotonic, sleep=clock.sleep)
 
+        def virtual_threaded_pacer() -> AutoThreadedTime:
+            clock = AutoThreadedTime()
+            log.instances.append(clock)
+            return clock
+
         monkeypatch.setattr(_ratelimit, "default_pacer", virtual_pacer)
+        monkeypatch.setattr(_ratelimit, "default_threaded_pacer", virtual_threaded_pacer)
     return log
 
 
@@ -454,3 +486,8 @@ def virtual_time() -> type[VirtualTime]:
 @pytest.fixture
 def probe_lock() -> type[ProbeLock]:
     return ProbeLock
+
+
+@pytest.fixture
+def auto_threaded_time() -> type[AutoThreadedTime]:
+    return AutoThreadedTime

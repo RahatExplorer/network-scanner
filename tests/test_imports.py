@@ -23,6 +23,7 @@ PACKAGE_DIR = SRC / "netsentinel"
 
 EXPECTED_MODULES = {
     "netsentinel",
+    "netsentinel._dispatch",
     "netsentinel._ratelimit",
     "netsentinel.__main__",
     "netsentinel.cli",
@@ -46,6 +47,7 @@ ORDINARY_MODULES = sorted(DISCOVERED - {"netsentinel.__main__"})
 # socket and threading below cannot break their own initialisation.
 STDLIB_PRELOAD = [
     "argparse",
+    "concurrent.futures",
     "contextlib",
     "dataclasses",
     "datetime",
@@ -231,6 +233,7 @@ ALLOWED_IMPORTS = {
     "resolver": {"errors", "config", "models"},
     "safety": {"errors", "config", "models"},
     "_ratelimit": set(),
+    "_dispatch": {"models", "scanner", "_ratelimit"},
     "scanner": {"errors", "config", "models", "_ratelimit"},
     "reporter": {"__init__", "errors", "models"},
     "service": {
@@ -242,6 +245,7 @@ ALLOWED_IMPORTS = {
         "safety",
         "scanner",
         "_ratelimit",
+        "_dispatch",
     },
     "cli": {"__init__", "errors", "config", "models", "validator", "reporter", "service"},
     "__main__": {"cli"},

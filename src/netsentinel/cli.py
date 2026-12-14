@@ -7,6 +7,7 @@ the console.
 
 import argparse
 import contextlib
+import dataclasses
 import logging
 import os
 import socket
@@ -22,8 +23,11 @@ from netsentinel.config import (
     DEFAULT_DNS_TIMEOUT,
     DEFAULT_RATE,
     DEFAULT_TIMEOUT,
+    DEFAULT_WORKERS,
     MAX_RATE,
+    MAX_WORKERS,
     MIN_RATE,
+    MIN_WORKERS,
     REPORTS_DIR,
     ScanConfig,
 )
@@ -37,7 +41,13 @@ from netsentinel.errors import (
 from netsentinel.models import ScanSummary
 from netsentinel.reporter import FORMATS, render, sanitize_ascii
 from netsentinel.service import ScanDeps, ScanInterrupted, ScanRequest, run_scan
-from netsentinel.validator import parse_dns_timeout, parse_ports, parse_rate, parse_timeout
+from netsentinel.validator import (
+    parse_dns_timeout,
+    parse_ports,
+    parse_rate,
+    parse_timeout,
+    parse_workers,
+)
 
 EXIT_OK: Final = 0
 EXIT_INTERNAL_ERROR: Final = 1
@@ -130,6 +140,15 @@ def build_parser() -> argparse.ArgumentParser:
             f"(default {DEFAULT_RATE:g}); the first probe starts at once"
         ),
     )
+    parser.add_argument(
+        "--workers",
+        metavar="N",
+        default=str(DEFAULT_WORKERS),
+        help=(
+            f"probes in flight at once, {MIN_WORKERS}-{MAX_WORKERS} "
+            f"(default {DEFAULT_WORKERS}); probe starts are still limited by --rate"
+        ),
+    )
     family = parser.add_mutually_exclusive_group()
     family.add_argument(
         "-4", dest="family", action="store_const", const=socket.AF_INET, help="IPv4 only"
@@ -179,6 +198,19 @@ class _AsciiFormatter(logging.Formatter):
 
 def _error(stream: TextIO, message: str) -> None:
     stream.write(f"{PROG}: error: {sanitize_ascii(message)}\n")
+
+
+def _notice(stream: TextIO, message: str) -> None:
+    stream.write(f"{PROG}: {sanitize_ascii(message)}\n")
+    stream.flush()
+
+
+def _with_notices(deps: ScanDeps | None, err: TextIO) -> ScanDeps:
+    """Show the scan's progress notices on ``err`` unless a caller set its own."""
+    scan_deps = deps if deps is not None else ScanDeps()
+    if scan_deps.notice is not None:
+        return scan_deps
+    return dataclasses.replace(scan_deps, notice=lambda text: _notice(err, text))
 
 
 def _is_link(path: Path) -> bool:
@@ -446,9 +478,12 @@ def main(  # noqa: PLR0911, PLR0912
             allow_public=args.allow_public,
             family=args.family,
             rate=parse_rate(args.rate),
+            workers=parse_workers(args.workers),
         )
         try:
-            summary = run_scan(ScanRequest(tuple(args.targets), ports, config), deps)
+            summary = run_scan(
+                ScanRequest(tuple(args.targets), ports, config), _with_notices(deps, err)
+            )
         except ScanInterrupted as interrupted:
             err.write(f"{PROG}: interrupted; reporting partial results\n")
             try:
