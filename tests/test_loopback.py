@@ -21,6 +21,7 @@ import contextlib
 import io
 import json
 import socket
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -226,3 +227,39 @@ def test_localhost_with_ipv4_flag_scans_only_127_0_0_1() -> None:
     assert len(lines) == 1
     assert "127.0.0.1" in lines[0]
     assert "open" in lines[0]
+
+
+@P
+def test_concurrent_scan_over_loopback_matches_one_worker(
+    family: int, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Four workers with the real threaded pacer give the one-worker rows."""
+    monkeypatch.chdir(tmp_path)
+    target = LOOPBACKS[family]
+    with contextlib.ExitStack() as stack:
+        listening = [stack.enter_context(_port(family, listen=True)) for _ in range(3)]
+        closed = [stack.enter_context(_closed_port(family)) for _ in range(3)]
+        ports = ",".join(str(port) for port in [*listening, *closed])
+        options = ["--rate", "100", "--timeout", "5", "--format", "json"]
+
+        def scan(workers: str) -> list[tuple[str, int, str]]:
+            out, err = io.StringIO(), io.StringIO()
+            code = cli.main(
+                ["-p", ports, "--workers", workers, *options, target],
+                stdout=out,
+                stderr=err,
+            )
+            assert code == 0, err.getvalue()
+            assert err.getvalue() == ""
+            rows = json.loads(out.getvalue())["results"]
+            return [(r["address"], r["port"], r["status"]) for r in rows]
+
+        many, one = scan("4"), scan("1")
+    assert many == one
+    expected = sorted([*listening, *closed])
+    assert [port for _address, port, _status in many] == expected
+    assert {port: status for _address, port, status in many} == {
+        **dict.fromkeys(listening, "open"),
+        **dict.fromkeys(closed, "closed"),
+    }
+    assert not [t for t in threading.enumerate() if t.name.startswith("netsentinel-probe")]

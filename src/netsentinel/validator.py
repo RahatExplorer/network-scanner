@@ -24,6 +24,7 @@ from netsentinel.config import (
     MIN_TIMEOUT,
     check_rate,
     check_seconds,
+    check_workers,
 )
 from netsentinel.errors import ConfigError, PortSpecError, TargetSpecError
 from netsentinel.models import HostName, IPAddress, IPNetwork, TargetSpec
@@ -42,6 +43,10 @@ _NUMERIC_LABEL_RE = re.compile(r"(?:0x[0-9a-f]*|[0-9]+)\Z")
 _SHOW_LIMIT = 40
 _PORT_SPEC_CHARS = frozenset("0123456789,- ")
 _DECIMAL_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?\Z")
+_WHOLE_RE = re.compile(r"[0-9]+\Z")
+# More digits than this cannot be a valid worker count; checked before int()
+# so a huge digit string is refused without converting it.
+_MAX_WORKER_DIGITS = 4
 
 
 def _show(value: object) -> str:
@@ -151,6 +156,26 @@ def parse_dns_timeout(value: str | float) -> float:
     return parse_timeout(
         value, name="dns timeout", minimum=MIN_DNS_TIMEOUT, maximum=MAX_DNS_TIMEOUT
     )
+
+
+def parse_workers(value: str | int) -> int:
+    """Parse the number of probes in flight at once (1-32).
+
+    Text must be ASCII decimal digits, optionally surrounded by ASCII spaces
+    (as for ``--rate`` and the timeouts). Signs, decimal points, exponents,
+    underscores, leading zeros, other whitespace and non-ASCII digits are
+    rejected; zero and values above the maximum fail the bounds check.
+    """
+    if isinstance(value, str):
+        text = value.strip(" ")
+        if not value.isascii() or not _WHOLE_RE.match(text):
+            raise ConfigError(f"workers must be a whole number, got {_show(value)}")
+        if len(text) > 1 and text.startswith("0"):
+            raise ConfigError(f"workers {_show(value)}: leading zeros are not allowed")
+        number: object = int(text) if len(text) <= _MAX_WORKER_DIGITS else 10**_MAX_WORKER_DIGITS
+    else:
+        number = value
+    return check_workers(number)
 
 
 def parse_rate(value: str | float) -> float:

@@ -66,6 +66,9 @@ def _probe(
     socket_factory: SocketFactory | None,
     clock: Clock | None,
     gate: _StartGate | None,
+    ticket: int | None = None,
+    on_attempt: Callable[[], None] | None = None,
+    on_created: Callable[[], None] | None = None,
 ) -> ScanResult | None:
     """Probe one port, creating its socket through ``gate`` if there is one.
 
@@ -73,6 +76,11 @@ def _probe(
     socket was created: the probe never started. The elapsed-time clock is
     read exactly twice per started probe, and the first read happens inside
     the gate, so time spent waiting for the rate limit is not counted.
+
+    Private hooks for the concurrent dispatcher: ``ticket`` is the probe's
+    pre-assigned gate ticket (otherwise the next one is taken here);
+    ``on_attempt`` runs immediately before the socket factory is called and
+    ``on_created`` only after it has returned a socket.
     """
     factory = socket_factory if socket_factory is not None else socket.socket
     now = clock if clock is not None else time.monotonic
@@ -81,9 +89,14 @@ def _probe(
     def on_start() -> None:
         nonlocal started
         started = now()
+        if on_attempt is not None:
+            on_attempt()
 
     def create() -> Any:
-        return factory(address.family, socket.SOCK_STREAM)
+        sock = factory(address.family, socket.SOCK_STREAM)
+        if on_created is not None:
+            on_created()
+        return sock
 
     error: ErrorInfo | None = None
     try:
@@ -91,7 +104,7 @@ def _probe(
             on_start()
             sock = create()
         else:
-            sock = gate.open(gate.issue(), create, on_start)
+            sock = gate.open(gate.issue() if ticket is None else ticket, create, on_start)
             if sock is None:
                 return None
     except OSError as exc:

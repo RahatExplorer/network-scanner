@@ -190,9 +190,19 @@ def default_pacer() -> _Pacer:
     return _SleepPacer()
 
 
-def new_gate(rate: float, pacer: _Pacer | None) -> _StartGate:
-    """Build the start gate for one scan; ``None`` means the default pacer.
+def default_threaded_pacer() -> _Pacer:
+    """Return the real pacer for a scan with several worker threads."""
+    return _ConditionPacer()
 
-    ``default_pacer`` is looked up when called, so tests can replace it.
+
+def new_gate(rate: float, pacer: _Pacer | None, workers: int = 1) -> _StartGate:
+    """Build the start gate for one scan.
+
+    ``None`` means the default pacer for ``workers``: the sleeping pacer for
+    one worker, the condition-waiting pacer for more. A given pacer is used
+    as is and must suit the worker count. Both defaults are looked up when
+    called, so tests can replace them.
     """
-    return _StartGate(rate, pacer if pacer is not None else default_pacer())
+    if pacer is None:
+        pacer = default_pacer() if workers == 1 else default_threaded_pacer()
+    return _StartGate(rate, pacer)

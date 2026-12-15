@@ -38,9 +38,9 @@ python -m netsentinel --help
 
 ```text
 netsentinel [-h] [--version] -p PORTS [--timeout SEC]
-            [--dns-timeout SEC] [--rate N] [-4 | -6] [--allow-public]
-            [--format {text,json}] [-o FILE] [--force] [--show-closed]
-            [-v] TARGET [TARGET ...]
+            [--dns-timeout SEC] [--rate N] [--workers N] [-4 | -6]
+            [--allow-public] [--format {text,json}] [-o FILE] [--force]
+            [--show-closed] [-v] TARGET [TARGET ...]
 ```
 
 - `-p/--ports` is required: `80`, `22,80,443` or `1-1024`. At most 1,024
@@ -69,6 +69,17 @@ netsentinel [-h] [--version] -p PORTS [--timeout SEC]
   socket is created; the operating system decides exactly when the
   connection packet leaves. Time spent waiting for the limit is not part of
   a probe's `elapsed_ms`.
+- `--workers` is how many probes may be in flight at once (default 1, range
+  1-32). Workers never bypass `--rate`: every socket is still created
+  through the same limiter, in port and address order, so more workers only
+  help when probes wait for their timeout. For example `--rate 10 --workers
+  8` still starts at most 10 probes per second, but up to 8 slow ones can
+  wait for their timeout together. At most `N` sockets are open at a time.
+  Results are always reported in the same order as with one worker. Names
+  are still resolved one at a time, before any probe starts. With one
+  worker no thread is started. `--workers` takes ASCII digits only
+  (surrounding spaces are ignored); signs, decimals, exponents and leading
+  zeros (`08`) are rejected.
 - Both timeouts and `--rate` take plain decimal numbers only, such as `2`,
   `0.5` or `30` (surrounding spaces are ignored). Signs (`+2`), exponents
   (`1e1`), underscores (`1_0`), `inf`, `nan`, tabs, line breaks and
@@ -98,7 +109,12 @@ netsentinel [-h] [--version] -p PORTS [--timeout SEC]
   for containment. An existing report is only overwritten with
   `--force`. All of this is checked before scanning.
 - Ctrl+C during scanning prints or writes the results completed so far,
-  marked as interrupted, and exits with `130`.
+  marked as interrupted, and exits with `130`. With more than one worker no
+  further probe starts, and probes already connecting are allowed to finish
+  (each within `--timeout`); a notice on stderr says how many. A second
+  Ctrl+C does not cut this short. The report then lists every completed
+  probe in order and may have gaps where a probe did not finish; an
+  unresolved-name row is kept only if every probe before it completed.
 
 Port states: `open` (connection accepted), `closed` (connection refused),
 `filtered` (no answer before the timeout), `error` (other socket error, with
@@ -131,8 +147,15 @@ behaviour:
 Exit codes: `0` scan completed, `1` internal error, `2` usage or validation
 error, `3` safety refusal, `4` no target could be resolved, `130` interrupted.
 
-Scans run sequentially, one probe at a time. Concurrency and CSV output are
-planned for later phases.
+By default scans run one probe at a time; `--workers` allows more. CSV
+output is planned for a later phase.
+
+When NetSentinel is used as a library with more than one worker, an injected
+`ScanDeps.clock` (used for `elapsed_ms`) is called from several threads at
+once and must be thread-safe. It is separate from the rate limiter's own
+time source. `ScanDeps.notice`, if set, receives progress messages such as
+the Ctrl+C notice above, always in the thread that called `run_scan`;
+without it nothing is printed.
 
 ## Development
 

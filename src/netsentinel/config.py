@@ -26,6 +26,13 @@ DEFAULT_RATE: Final = 10.0
 MIN_RATE: Final = 0.1
 MAX_RATE: Final = 100.0
 
+# Probes in flight at once. One worker scans in the calling thread, exactly as
+# before; more workers run probes in a bounded thread pool. Socket creation
+# stays serialized and rate-limited by the scan's single start gate.
+DEFAULT_WORKERS: Final = 1
+MIN_WORKERS: Final = 1
+MAX_WORKERS: Final = 32
+
 MIN_PORT: Final = 1
 MAX_PORT: Final = 65535
 
@@ -103,6 +110,20 @@ def check_rate(value: object, *, minimum: float = MIN_RATE, maximum: float = MAX
     return rate
 
 
+def check_workers(value: object, *, minimum: int = MIN_WORKERS, maximum: int = MAX_WORKERS) -> int:
+    """Return ``value`` if it is a whole number of workers within bounds.
+
+    Raises:
+        ConfigError: if the value is not exactly an ``int`` (``bool`` and
+            ``float`` included) or lies outside ``[minimum, maximum]``.
+    """
+    if type(value) is not int:
+        raise ConfigError("workers must be a whole number")
+    if not minimum <= value <= maximum:
+        raise ConfigError(f"workers must be between {minimum} and {maximum}")
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class ScanConfig:
     """Validated settings for one scan. An invalid instance cannot exist."""
@@ -112,6 +133,7 @@ class ScanConfig:
     allow_public: bool = False
     family: int | None = None
     rate: float = DEFAULT_RATE
+    workers: int = DEFAULT_WORKERS
 
     def __post_init__(self) -> None:
         timeout = check_seconds(
@@ -126,6 +148,7 @@ class ScanConfig:
         object.__setattr__(self, "timeout", timeout)
         object.__setattr__(self, "dns_timeout", dns_timeout)
         object.__setattr__(self, "rate", check_rate(self.rate))
+        check_workers(self.workers)
         if not isinstance(self.allow_public, bool):
             raise ConfigError("allow_public must be a boolean")
         if self.family is not None and self.family not in SUPPORTED_FAMILIES:

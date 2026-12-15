@@ -623,8 +623,8 @@ def test_ctrl_c_during_creation_cancels_the_gate(
 ) -> None:
     gates: list[_StartGate] = []
 
-    def capturing(rate: float, pacer: Any) -> _StartGate:
-        gates.append(new_gate(rate, pacer))
+    def capturing(rate: float, pacer: Any, workers: int = 1) -> _StartGate:
+        gates.append(new_gate(rate, pacer, workers))
         return gates[-1]
 
     monkeypatch.setattr(service, "new_gate", capturing)

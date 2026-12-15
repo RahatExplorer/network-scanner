@@ -16,7 +16,10 @@ Order is a security property:
    whole invocation.
 4. The scanner connects only to the stored resolved socket addresses. Every
    socket is created through one start gate per scan, in plan order and at
-   most ``config.rate`` creations per second (the first one at once).
+   most ``config.rate`` creations per second (the first one at once). With
+   ``config.workers`` above 1, up to that many probes run at once in worker
+   threads (``_dispatch``); results stay in plan order. One worker scans in
+   the calling thread and starts no thread.
 
 ``run_scan`` runs two private stages: ``_plan_scan`` (steps 1-3 plus the
 -4/-6 filter and the probe limit; it never creates a socket) builds an
@@ -31,8 +34,15 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from netsentinel._ratelimit import _Pacer, new_gate
-from netsentinel.config import DEFAULT_RATE, MAX_PORTS, MAX_TOTAL_PROBES, ScanConfig
+from netsentinel._dispatch import Notice, run_concurrent
+from netsentinel._ratelimit import _Pacer, _StartGate, new_gate
+from netsentinel.config import (
+    DEFAULT_RATE,
+    DEFAULT_WORKERS,
+    MAX_PORTS,
+    MAX_TOTAL_PROBES,
+    ScanConfig,
+)
 from netsentinel.errors import (
     NoResolvableTargets,
     PortSpecError,
@@ -93,10 +103,17 @@ class ScanRequest:
 class ScanDeps:
     """Replaceable dependencies. ``None`` means the real implementation.
 
-    ``clock`` times each probe for ``elapsed_ms``. ``pacer`` is the rate
-    limiter's separate time source (``monotonic``, ``sleep`` and ``wait``);
-    it is private to NetSentinel and meant for tests. Waiting for the rate
-    limit is never part of ``elapsed_ms``.
+    ``clock`` times each probe for ``elapsed_ms``; with more than one worker
+    it is called from several threads at once and must be thread-safe.
+    ``pacer`` is the rate limiter's separate time source (``monotonic``,
+    ``sleep`` and ``wait``); it is private to NetSentinel and meant for
+    tests, and must suit the worker count. Waiting for the rate limit is
+    never part of ``elapsed_ms``.
+
+    ``notice`` receives progress messages that the caller may show, such as
+    "waiting for running probes" after Ctrl+C with several workers. It is
+    only called from the thread that called ``run_scan``. Without it nothing
+    is reported.
     """
 
     getaddrinfo: GetAddrInfo | None = None
@@ -104,6 +121,7 @@ class ScanDeps:
     clock: Clock | None = None
     now: Callable[[], datetime] | None = None
     pacer: _Pacer | None = None
+    notice: Notice | None = None
 
 
 class ScanInterrupted(KeyboardInterrupt):
@@ -169,6 +187,7 @@ class _ScanPlan:
     total_probes: int
     skipped: tuple[SkippedAddress, ...] = ()
     rate: float = DEFAULT_RATE
+    workers: int = DEFAULT_WORKERS
 
 
 _NETWORK_TYPES = (ipaddress.IPv4Network, ipaddress.IPv6Network)
@@ -393,6 +412,7 @@ def _plan_scan(request: ScanRequest, deps: ScanDeps) -> _ScanPlan:
         total_probes=total_probes,
         skipped=skipped,
         rate=config.rate,
+        workers=config.workers,
     )
 
 
@@ -406,7 +426,9 @@ def _execute_plan(plan: _ScanPlan, deps: ScanDeps, now: Callable[[], datetime]) 
     Raises:
         ScanInterrupted: Ctrl+C during scanning; carries the partial results.
     """
-    gate = new_gate(plan.rate, deps.pacer)
+    gate = new_gate(plan.rate, deps.pacer, plan.workers)
+    if plan.workers > 1:
+        return _execute_concurrently(plan, deps, now, gate)
     results: list[ScanResult] = []
     try:
         for item in plan.items:
@@ -440,6 +462,40 @@ def _execute_plan(plan: _ScanPlan, deps: ScanDeps, now: Callable[[], datetime]) 
         results=tuple(results),
         skipped=plan.skipped,
     )
+
+
+def _execute_concurrently(
+    plan: _ScanPlan, deps: ScanDeps, now: Callable[[], datetime], gate: _StartGate
+) -> ScanSummary:
+    """Step 5 with several workers; see ``_dispatch`` for the guarantees.
+
+    ``finished_at`` is read only after every worker thread has finished.
+
+    Raises:
+        ScanInterrupted: Ctrl+C during scanning; carries every completed
+            result in plan order, and each placeholder whose earlier probes
+            all completed.
+    """
+    outcome = run_concurrent(
+        plan.items,
+        plan.ports,
+        workers=plan.workers,
+        timeout=plan.timeout,
+        gate=gate,
+        socket_factory=deps.socket_factory,
+        clock=deps.clock,
+        notice=deps.notice,
+    )
+    summary = ScanSummary(
+        started_at=plan.started_at,
+        finished_at=now(),
+        results=outcome.results,
+        interrupted=outcome.interrupt is not None,
+        skipped=plan.skipped,
+    )
+    if outcome.interrupt is not None:
+        raise ScanInterrupted(summary) from outcome.interrupt
+    return summary
 
 
 def run_scan(request: ScanRequest, deps: ScanDeps | None = None) -> ScanSummary:
