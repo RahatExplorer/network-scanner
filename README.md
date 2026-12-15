@@ -33,13 +33,14 @@ From a source checkout (no installation needed):
 $env:PYTHONPATH = "src"
 python -m netsentinel -p 22,80,443 127.0.0.1
 python -m netsentinel -4 -p 1-1024 --format json -o report.json localhost
+python -m netsentinel -p 1-1024 --format csv -o scan.csv 10.0.0.0/30
 python -m netsentinel --help
 ```
 
 ```text
 netsentinel [-h] [--version] -p PORTS [--timeout SEC]
             [--dns-timeout SEC] [--rate N] [--workers N] [-4 | -6]
-            [--allow-public] [--format {text,json}] [-o FILE] [--force]
+            [--allow-public] [--format {text,json,csv}] [-o FILE] [--force]
             [--show-closed] [-v] TARGET [TARGET ...]
 ```
 
@@ -115,6 +116,48 @@ netsentinel [-h] [--version] -p PORTS [--timeout SEC]
   Ctrl+C does not cut this short. The report then lists every completed
   probe in order and may have gaps where a probe did not finish; an
   unresolved-name row is kept only if every probe before it completed.
+- `--format` is `text` (default), `json` or `csv`. The text report hides
+  closed ports unless `--show-closed` is given; JSON and CSV always list
+  every result and ignore `--show-closed`.
+
+### CSV reports
+
+`--format csv` writes one header row and then one row per result, in scan
+order, with these columns:
+
+```text
+target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror
+```
+
+- The header is always written, even when there are no results. There are
+  no metadata rows: start and finish times and the "interrupted" flag are
+  only in the text and JSON reports. An interrupted scan's CSV holds the
+  completed rows; the exit code `130` and the stderr message say that it
+  was interrupted.
+- A missing value (no address, port, elapsed time or error) is an empty
+  cell.
+- `port`, `errno` and `winerror` are whole numbers. `elapsed_ms` always has
+  exactly three decimals (`250.000`), never an exponent, and keeps a minus
+  sign if an injected clock ran backwards (`-250.000`, `-0.000`). It is
+  converted to a binary floating-point number first, so a whole number above
+  2^53 (9,007,199,254,740,992) is written to the nearest representable value
+  and can differ slightly from the JSON report. Numeric cells are never
+  prefixed with `'`.
+- Text cells (`target`, `address`, `status`, `error_type`,
+  `error_message`) are made ASCII first, exactly like the text report:
+  control, non-ASCII and invisible characters become backslash escapes
+  (`\u00a0`, `\n`), and `\` itself becomes `\\`. Then, if a cell would
+  start with `=`, `+`, `-` or `@` (after any leading spaces), a `'` is added
+  in front so that spreadsheet programs treat it as text, not as a formula.
+  The `'` is visible when the file is read as plain text.
+- Lines end with `\n` in report files. On standard output the operating
+  system's text mode applies, so Windows shows `\r\n` there.
+- The whole report is checked before anything is written. A value that
+  cannot be written safely (a wrong type, an infinite or NaN elapsed time,
+  a port outside 1-65535) is reported as an error, exit code `1` (`130` if
+  the scan had been interrupted), and no report is printed or written.
+- Report files use the same `-o`, `./reports` and `--force` rules as the
+  other formats.
 
 Port states: `open` (connection accepted), `closed` (connection refused),
 `filtered` (no answer before the timeout), `error` (other socket error, with
@@ -147,8 +190,7 @@ behaviour:
 Exit codes: `0` scan completed, `1` internal error, `2` usage or validation
 error, `3` safety refusal, `4` no target could be resolved, `130` interrupted.
 
-By default scans run one probe at a time; `--workers` allows more. CSV
-output is planned for a later phase.
+By default scans run one probe at a time; `--workers` allows more.
 
 When NetSentinel is used as a library with more than one worker, an injected
 `ScanDeps.clock` (used for `elapsed_ms`) is called from several threads at

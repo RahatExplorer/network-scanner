@@ -1,6 +1,13 @@
+import csv
 import io
+import itertools
 import json
+import math
+import re
 from datetime import UTC, datetime
+from decimal import Decimal
+from fractions import Fraction
+from typing import Any
 
 import pytest
 
@@ -8,7 +15,10 @@ from netsentinel import __version__
 from netsentinel.errors import ReportError
 from netsentinel.models import ErrorInfo, ScanResult, ScanStatus, ScanSummary
 from netsentinel.reporter import (
+    CSV_COLUMNS,
+    FORMATS,
     SCHEMA_VERSION,
+    format_csv,
     format_json,
     format_text,
     render,
@@ -173,10 +183,470 @@ def test_render_dispatch_and_unknown_format() -> None:
     assert render(SAMPLE, "text") == format_text(SAMPLE)
     assert render(SAMPLE, "json") == format_json(SAMPLE)
     with pytest.raises(ReportError):
-        render(SAMPLE, "csv")
+        render(SAMPLE, "xml")
 
 
 def test_write_report_to_stream() -> None:
     stream = io.StringIO()
     write_report(SAMPLE, stream, "json")
     assert json.loads(stream.getvalue())["tool"] == "netsentinel"
+
+
+# --- text and JSON are unchanged (snapshots taken from 719e25c, before CSV) ------
+
+TEXT_SNAPSHOT = (
+    f"NetSentinel {__version__} - TCP connect scan\n"
+    "Started:  2026-01-01T00:00:00+00:00\n"
+    "Finished: 2026-01-01T00:00:03+00:00\n"
+    "\n"
+    "TARGET        ADDRESS    PORT  STATUS      DETAIL\n"
+    "localhost     127.0.0.1  22    open\n"
+    "localhost     ::1        22    filtered\n"
+    "localhost     ::1        23    error       No route to host [errno 113, winerror 10065]\n"
+    "missing.test  -          -     unresolved  could not resolve missing.test\n"
+    "\n"
+    "Summary: 1 open, 1 closed, 1 filtered, 1 error, 1 unresolved (5 results)\n"
+    "Not shown: 1 closed (use --show-closed to list them)\n"
+)
+
+JSON_SNAPSHOT_RESULTS = [
+    ("localhost", "127.0.0.1", 22, "open", 1.5, None),
+    ("localhost", "127.0.0.1", 23, "closed", 0.4, None),
+    ("localhost", "::1", 22, "filtered", 2000.0, None),
+    ("localhost", "::1", 23, "error", 0.2, ("OSError", "No route to host", 113, 10065)),
+    (
+        "missing.test",
+        None,
+        None,
+        "unresolved",
+        None,
+        ("ResolutionError", "could not resolve missing.test", None, None),
+    ),
+]
+
+
+def _json_snapshot() -> str:
+    def value(item: object) -> str:
+        return json.dumps(item)
+
+    parts = []
+    for target, address, port, status, elapsed, error in JSON_SNAPSHOT_RESULTS:
+        if error is None:
+            error_text = "null"
+        else:
+            error_text = (
+                "{\n"
+                f'        "type": {value(error[0])},\n'
+                f'        "message": {value(error[1])},\n'
+                f'        "errno": {value(error[2])},\n'
+                f'        "winerror": {value(error[3])}\n'
+                "      }"
+            )
+        parts.append(
+            "    {\n"
+            f'      "target": {value(target)},\n'
+            f'      "address": {value(address)},\n'
+            f'      "port": {value(port)},\n'
+            f'      "status": {value(status)},\n'
+            f'      "elapsed_ms": {value(elapsed)},\n'
+            f'      "error": {error_text}\n'
+            "    }"
+        )
+    return (
+        "{\n"
+        '  "schema_version": 1,\n'
+        '  "tool": "netsentinel",\n'
+        f'  "version": "{__version__}",\n'
+        '  "started_at": "2026-01-01T00:00:00+00:00",\n'
+        '  "finished_at": "2026-01-01T00:00:03+00:00",\n'
+        '  "interrupted": false,\n'
+        '  "counts": {\n'
+        '    "open": 1,\n'
+        '    "closed": 1,\n'
+        '    "filtered": 1,\n'
+        '    "error": 1,\n'
+        '    "unresolved": 1\n'
+        "  },\n"
+        '  "results": [\n' + ",\n".join(parts) + "\n  ]\n}\n"
+    )
+
+
+def test_text_output_is_unchanged() -> None:
+    assert format_text(SAMPLE) == TEXT_SNAPSHOT
+    assert render(SAMPLE, "text") == TEXT_SNAPSHOT
+    shown = format_text(SAMPLE, show_closed=True)
+    assert "localhost     127.0.0.1  23    closed\n" in shown
+    assert "Not shown" not in shown
+
+
+def test_json_output_is_unchanged() -> None:
+    assert format_json(SAMPLE) == _json_snapshot()
+    assert render(SAMPLE, "json", show_closed=True) == _json_snapshot()
+
+
+# --- CSV: layout -----------------------------------------------------------------
+
+HEADER = "target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror\n"
+TEXT_COLUMNS = ("target", "address", "error_type", "error_message")
+ELAPSED_RE = re.compile(r"\A-?[0-9]+\.[0-9]{3}\Z")
+INT_RE = re.compile(r"\A-?(0|[1-9][0-9]*)\Z")
+
+
+def _rows(text: str) -> list[list[str]]:
+    return list(csv.reader(io.StringIO(text, newline="")))
+
+
+def test_csv_is_a_supported_format() -> None:
+    assert FORMATS == ("text", "json", "csv")
+    assert ",".join(CSV_COLUMNS) + "\n" == HEADER
+
+
+def test_csv_sample_exact_output() -> None:
+    assert format_csv(SAMPLE) == (
+        HEADER
+        + "localhost,127.0.0.1,22,open,1.500,,,,\n"
+        + "localhost,127.0.0.1,23,closed,0.400,,,,\n"
+        + "localhost,::1,22,filtered,2000.000,,,,\n"
+        + "localhost,::1,23,error,0.200,OSError,No route to host,113,10065\n"
+        + "missing.test,,,unresolved,,ResolutionError,could not resolve missing.test,,\n"
+    )
+
+
+def test_csv_empty_report_has_only_the_header() -> None:
+    assert format_csv(_summary()) == HEADER
+    interrupted = ScanSummary(START, END, (), interrupted=True)
+    assert format_csv(interrupted) == HEADER
+
+
+def test_csv_has_no_metadata_and_ignores_show_closed() -> None:
+    interrupted = ScanSummary(START, END, SAMPLE.results, interrupted=True)
+    assert format_csv(interrupted) == format_csv(SAMPLE)
+    assert render(SAMPLE, "csv") == format_csv(SAMPLE)
+    assert render(SAMPLE, "csv", show_closed=True) == format_csv(SAMPLE)
+    assert render(SAMPLE, "csv", show_closed=False) == format_csv(SAMPLE)
+    assert len(_rows(format_csv(SAMPLE))) == 1 + len(SAMPLE.results)  # closed rows included
+
+
+def test_csv_round_trips_a_benign_summary() -> None:
+    rows = _rows(format_csv(SAMPLE))
+    assert rows[0] == list(CSV_COLUMNS)
+    for row, result in zip(rows[1:], SAMPLE.results, strict=True):
+        record = dict(zip(CSV_COLUMNS, row, strict=True))
+        assert record["target"] == result.target
+        assert record["address"] == (result.address or "")
+        assert record["port"] == ("" if result.port is None else str(result.port))
+        assert record["status"] == str(result.status)
+        expected = to_json_obj(SAMPLE)["results"][SAMPLE.results.index(result)]  # type: ignore[index]
+        if result.elapsed_ms is None:
+            assert record["elapsed_ms"] == ""
+        else:
+            assert float(record["elapsed_ms"]) == expected["elapsed_ms"]
+
+
+def test_csv_quotes_commas_quotes_and_escapes_newlines() -> None:
+    error = ErrorInfo("OSError", 'bad, "quoted"\r\nsecond line', 5)
+    text = format_csv(_summary(ScanResult("a,b", "::1", 1, ScanStatus.ERROR, 1.0, error)))
+    assert text.count("\n") == 2  # header and one row: no raw line break inside a cell
+    assert "\r" not in text
+    rows = _rows(text)
+    assert rows[1][0] == "a,b"
+    assert rows[1][6] == 'bad, "quoted"\\r\\nsecond line'
+
+
+def test_csv_output_is_ascii_with_lf_line_endings() -> None:
+    results = [
+        ScanResult("h\u00e9\u2028te", "::1", 1, ScanStatus.OPEN, 1.0),
+        ScanResult("\x00\x1b[31m", None, None, ScanStatus.UNRESOLVED),
+    ]
+    text = format_csv(_summary(*results))
+    assert text.isascii()
+    assert "\r" not in text
+    assert text.endswith("\n")
+    assert all(" " <= c <= "~" for c in text.replace("\n", ""))
+
+
+# --- CSV: text columns, sanitizing and the formula guard ----------------------------
+
+TRIGGERS = ("=", "+", "-", "@")
+LEADS = (
+    *("", " ", "   "),
+    *("\t", "\r", "\n", "\r\n", "\x00", "\x0b", "\x0c", "\x1f", "\x7f", "\x85"),
+    *("\u00a0", "\u2007", "\u2028", "\u2029", "\u3000", "\u200b", "\ufeff", "\u202e"),
+    *(" \t", "\u00a0 ", " \ufeff ", "\t\r\n", "\u200b\u00a0"),
+)
+
+
+def _expected_cell(raw: str) -> str:
+    """The guard written out independently: sanitize, then prefix a trigger."""
+    cell = sanitize_ascii(raw)
+    stripped = cell.lstrip(" ")
+    return "'" + cell if stripped[:1] in {"=", "+", "-", "@"} else cell
+
+
+def _row_with(column: str, value: str) -> ScanResult:
+    error = ErrorInfo("OSError", "message", 1, 2)
+    fields: dict[str, Any] = {"target": "t", "address": "::1"}
+    if column in {"target", "address"}:
+        fields[column] = value
+    else:
+        error = ErrorInfo(
+            value if column == "error_type" else "OSError",
+            value if column == "error_message" else "message",
+            1,
+            2,
+        )
+    return ScanResult(fields["target"], fields["address"], 80, ScanStatus.ERROR, 1.0, error)
+
+
+def _assert_safe_text_cell(cell: str) -> None:
+    assert all(" " <= c <= "~" for c in cell), cell
+    first = cell.lstrip(" ")[:1]
+    assert first not in {"=", "+", "-", "@", "\t", "\r", "\n"}, cell
+
+
+def _cells(values: list[str], column: str) -> list[str]:
+    text = format_csv(_summary(*(_row_with(column, value) for value in values)))
+    rows = _rows(text)
+    assert len(rows) == 1 + len(values)  # exactly one row per result
+    index = CSV_COLUMNS.index(column)
+    return [row[index] for row in rows[1:]]
+
+
+@pytest.mark.parametrize("column", TEXT_COLUMNS)
+def test_csv_formula_grid(column: str) -> None:
+    values = [lead + trigger + "1+1" for lead in LEADS for trigger in TRIGGERS]
+    for raw, cell in zip(values, _cells(values, column), strict=True):
+        _assert_safe_text_cell(cell)
+        assert cell == _expected_cell(raw)
+        sanitized_lead = sanitize_ascii(raw)[: len(sanitize_ascii(raw)) - 4]
+        if sanitized_lead.strip(" ") == "":
+            assert cell.startswith("'"), (raw, cell)  # a raw trigger led the cell
+            assert cell.count("'") == 1
+        else:
+            assert cell.startswith(" " * (len(cell) - len(cell.lstrip(" "))) + "\\")
+            assert not cell.startswith("'")  # an escape led the cell
+
+
+@pytest.mark.parametrize("column", TEXT_COLUMNS)
+def test_csv_known_attacks_are_neutralised(column: str) -> None:
+    attacks = [
+        "=cmd|' /C calc'!A0",
+        '=HYPERLINK("http://x","y")',
+        "@SUM(1+1)",
+        "+1+1",
+        "-2+3",
+        " =1+1",
+        "\uff1d1+1",
+    ]
+    cells = _cells(attacks, column)
+    assert cells == [
+        "'=cmd|' /C calc'!A0",
+        '\'=HYPERLINK("http://x","y")',
+        "'@SUM(1+1)",
+        "'+1+1",
+        "'-2+3",
+        "' =1+1",
+        "\\uff1d1+1",
+    ]
+    for cell in cells:
+        _assert_safe_text_cell(cell)
+
+
+def test_csv_every_short_string_is_guarded() -> None:
+    alphabet = [*"=+-@", " ", "\t", "\r", "\n", "\x00", "\u00a0", "\u2028", "\ufeff"]
+    alphabet += [",", '"', "'", "a"]
+    values = [
+        "".join(chars)
+        for length in range(1, 4)
+        for chars in itertools.product(alphabet, repeat=length)
+    ]
+    assert len(values) == 16 + 16**2 + 16**3
+    for column in ("target", "error_message"):
+        for raw, cell in zip(values, _cells(values, column), strict=True):
+            _assert_safe_text_cell(cell)
+            assert cell == _expected_cell(raw)
+
+
+@pytest.mark.parametrize(
+    "value", ["127.0.0.1", "::1", "10.0.0.0/30", "closed", "ConnectionRefusedError", "a-b"]
+)
+def test_csv_does_not_over_escape(value: str) -> None:
+    for column in TEXT_COLUMNS:
+        assert _cells([value], column) == [value]
+
+
+def test_csv_status_column_is_plain() -> None:
+    results = [ScanResult("t", "::1", 1, status, 1.0) for status in ScanStatus]
+    rows = _rows(format_csv(_summary(*results)))
+    assert [row[3] for row in rows[1:]] == [str(status) for status in ScanStatus]
+
+
+def test_csv_empty_text_and_missing_values_are_empty_cells() -> None:
+    result = ScanResult("", None, None, ScanStatus.UNRESOLVED)
+    assert format_csv(_summary(result)) == HEADER + ",,,unresolved,,,,,\n"
+    error = ErrorInfo("", "")
+    result = ScanResult("t", None, None, ScanStatus.UNRESOLVED, None, error)
+    assert format_csv(_summary(result)) == HEADER + "t,,,unresolved,,,,,\n"
+
+
+# --- CSV: numeric columns ------------------------------------------------------------
+
+
+def _elapsed_cell(value: Any) -> str:
+    result = ScanResult("t", "::1", 80, ScanStatus.OPEN, value)
+    return _rows(format_csv(_summary(result)))[1][4]
+
+
+@pytest.mark.parametrize(
+    ("value", "cell"),
+    [
+        (None, ""),
+        (0, "0.000"),
+        (5, "5.000"),
+        (-5, "-5.000"),
+        (1.5, "1.500"),
+        (2.675, "2.675"),
+        (0.0005, "0.001"),
+        (-250.0, "-250.000"),
+        (-0.0004, "-0.000"),
+        (-1e-9, "-0.000"),
+        (-0.0, "-0.000"),
+        (1e-7, "0.000"),
+        (1e16, "10000000000000000.000"),
+        (2**53 + 1, "9007199254740992.000"),  # documented float precision limit
+    ],
+)
+def test_csv_elapsed_ms_format(value: Any, cell: str) -> None:
+    assert _elapsed_cell(value) == cell
+    if value is not None:
+        assert ELAPSED_RE.match(cell)
+        assert not cell.startswith("'")
+
+
+def test_csv_elapsed_matches_json_value_for_floats() -> None:
+    values = [1.5, 0.4, 2000.0, -250.0, -0.0004, 1e16, 1e-7, 123.4565, 1e300, 5]
+    for value in values:
+        cell = _elapsed_cell(value)
+        assert ELAPSED_RE.match(cell)
+        json_value = ScanResult("t", None, 1, ScanStatus.OPEN, value).to_dict()["elapsed_ms"]
+        assert float(cell) == json_value
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        math.inf,
+        -math.inf,
+        math.nan,
+        True,
+        False,
+        "1.0",
+        "=1+1",
+        Decimal("1.5"),
+        Fraction(1, 2),
+        10**400,
+        -(10**400),
+        type("FloatSub", (float,), {})(1.5),
+        type("IntSub", (int,), {})(2),
+        complex(1, 0),
+        [1.0],
+    ],
+    ids=repr,
+)
+def test_csv_rejects_bad_elapsed_ms(value: Any) -> None:
+    result = ScanResult("t", "::1", 80, ScanStatus.OPEN, value)
+    with pytest.raises(ReportError, match="cannot write CSV report: elapsed_ms"):
+        format_csv(_summary(result))
+
+
+@pytest.mark.parametrize(
+    ("port", "errno", "winerror", "cells"),
+    [
+        (1, None, None, ["1", "", ""]),
+        (65535, -5, 10061, ["65535", "-5", "10061"]),
+        (80, 0, 0, ["80", "0", "0"]),
+    ],
+)
+def test_csv_integer_columns(port: int, errno: Any, winerror: Any, cells: list[str]) -> None:
+    error = ErrorInfo("OSError", "m", errno, winerror)
+    row = _rows(format_csv(_summary(ScanResult("t", "::1", port, ScanStatus.ERROR, 1.0, error))))
+    assert [row[1][2], row[1][7], row[1][8]] == cells
+    assert all(cell == "" or INT_RE.match(cell) for cell in cells)
+
+
+@pytest.mark.parametrize(
+    ("result", "column"),
+    [
+        (ScanResult("t", "::1", "=1+1", ScanStatus.OPEN), "port"),  # type: ignore[arg-type]
+        (ScanResult("t", "::1", True, ScanStatus.OPEN), "port"),
+        (ScanResult("t", "::1", 0, ScanStatus.OPEN), "port"),
+        (ScanResult("t", "::1", 70000, ScanStatus.OPEN), "port"),
+        (ScanResult("t", "::1", -1, ScanStatus.OPEN), "port"),
+        (ScanResult("t", "::1", 80.0, ScanStatus.OPEN), "port"),  # type: ignore[arg-type]
+        (ScanResult("t", "::1", 80, ScanStatus.ERROR, 1.0, ErrorInfo("E", "m", "5")), "errno"),  # type: ignore[arg-type]
+        (ScanResult("t", "::1", 80, ScanStatus.ERROR, 1.0, ErrorInfo("E", "m", True)), "errno"),
+        (
+            ScanResult("t", "::1", 80, ScanStatus.ERROR, 1.0, ErrorInfo("E", "m", None, 1.0)),
+            "winerror",
+        ),  # type: ignore[arg-type]
+        (ScanResult("t", "::1", 80, ScanStatus.ERROR, 1.0, ErrorInfo("E", "m", 10**5000)), "errno"),
+        (ScanResult(None, "::1", 80, ScanStatus.OPEN), "target"),  # type: ignore[arg-type]
+        (ScanResult(b"t", "::1", 80, ScanStatus.OPEN), "target"),  # type: ignore[arg-type]
+        (ScanResult(type("S", (str,), {})("t"), "::1", 80, ScanStatus.OPEN), "target"),
+        (ScanResult("t", 1, 80, ScanStatus.OPEN), "address"),  # type: ignore[arg-type]
+        (ScanResult("t", "::1", 80, "open"), "status"),  # type: ignore[arg-type]
+        (ScanResult("t", "::1", 80, ScanStatus.ERROR, 1.0, ErrorInfo(None, "m")), "error_type"),  # type: ignore[arg-type]
+        (ScanResult("t", "::1", 80, ScanStatus.ERROR, 1.0, ErrorInfo("E", 5)), "error_message"),  # type: ignore[arg-type]
+        (ScanResult("t", "::1", 80, ScanStatus.ERROR, 1.0, "boom"), "error"),  # type: ignore[arg-type]
+    ],
+)
+def test_csv_rejects_values_of_the_wrong_type(result: ScanResult, column: str) -> None:
+    with pytest.raises(ReportError, match=f"cannot write CSV report: {column} "):
+        format_csv(_summary(SAMPLE.results[0], result))
+
+
+def test_csv_rejects_rows_that_are_not_results() -> None:
+    with pytest.raises(ReportError, match="cannot write CSV report: result "):
+        format_csv(ScanSummary(START, END, (SAMPLE.results[0], {"target": "t"})))  # type: ignore[arg-type]
+    with pytest.raises(ReportError, match="cannot write CSV report: results "):
+        format_csv(ScanSummary(START, END, list(SAMPLE.results)))  # type: ignore[arg-type]
+
+
+def test_csv_error_messages_never_echo_the_value() -> None:
+    hostile = ScanResult("t", "::1", "=cmd|' /C calc'!A0\n", ScanStatus.OPEN)  # type: ignore[arg-type]
+    with pytest.raises(ReportError) as info:
+        format_csv(_summary(hostile))
+    assert str(info.value) == "cannot write CSV report: port is not a whole number"
+
+
+def test_csv_numeric_cells_across_a_generated_scan() -> None:
+    results = [
+        ScanResult(
+            f"h{i}",
+            "::1",
+            port,
+            ScanStatus.ERROR,
+            elapsed,
+            ErrorInfo("OSError", "m", errno, winerror),
+        )
+        for i, (port, elapsed, errno, winerror) in enumerate(
+            itertools.product(
+                (1, 80, 65535),
+                (0.0, -0.0, 1.2345, -7.5, 1e9),
+                (None, 0, -5, 113),
+                (None, 10061),
+            )
+        )
+    ]
+    rows = _rows(format_csv(_summary(*results)))
+    for row in rows[1:]:
+        assert INT_RE.match(row[2])
+        assert ELAPSED_RE.match(row[4])
+        assert all(cell == "" or INT_RE.match(cell) for cell in (row[7], row[8]))
+        assert all(set(row[i]) <= set("0123456789.-") for i in (2, 4, 7, 8))
+
+
+def test_write_report_csv_to_stream() -> None:
+    stream = io.StringIO()
+    write_report(SAMPLE, stream, "csv", show_closed=True)
+    assert stream.getvalue() == format_csv(SAMPLE)
