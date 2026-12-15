@@ -2,6 +2,7 @@ import builtins
 import io
 import json
 import logging
+import math
 import os
 import socket
 import sys
@@ -88,7 +89,7 @@ def test_version(run: Callable[..., Run]) -> None:
         ["127.0.0.1"],
         ["-p", "80"],
         ["-p", "80", "-4", "-6", "127.0.0.1"],
-        ["-p", "80", "--format", "csv", "127.0.0.1"],
+        ["-p", "80", "--format", "xml", "127.0.0.1"],
         ["-p", "80", "--allow", "127.0.0.1"],
         ["-p", "80", "--unknown", "127.0.0.1"],
     ],
@@ -1535,3 +1536,244 @@ def test_valid_posix_path_reaches_the_disk_checks(monkeypatch: pytest.MonkeyPatc
     )
     assert result == PurePosixPath("/work/reports/good/report.txt")
     assert seen == [(PurePosixPath("/work/reports"), result)]
+
+
+# --- CSV reports -------------------------------------------------------------------
+
+CSV_HEADER = "target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror\n"
+
+
+def _csv_main(
+    argv: list[str],
+    *,
+    net: Any,
+    fake_dns: Callable[..., Any],
+    fixed_now: Any,
+    clock: Callable[[], float] | None = None,
+) -> Run:
+    """Run the CLI with fake DNS and network and a deterministic elapsed clock."""
+    out, err = io.StringIO(), io.StringIO()
+    deps = ScanDeps(
+        getaddrinfo=fake_dns(),
+        socket_factory=net,
+        now=fixed_now,
+        clock=clock if clock is not None else _StepClock(),
+    )
+    code = cli.main(argv, stdout=out, stderr=err, deps=deps)
+    return Run(code, out.getvalue(), err.getvalue())
+
+
+class _StepClock:
+    """Elapsed-time clock advancing 0.25 s per read, so every probe takes 250 ms."""
+
+    def __init__(self) -> None:
+        self.value = 100.0
+
+    def __call__(self) -> float:
+        self.value += 0.25
+        return self.value
+
+
+class _ListClock:
+    def __init__(self, *values: float) -> None:
+        self.values = list(values)
+
+    def __call__(self) -> float:
+        return self.values.pop(0)
+
+
+def test_usage_lists_csv(run: Callable[..., Run]) -> None:
+    result = run(["--help"])
+    assert "--format {text,json,csv}" in result.out
+
+
+def test_csv_report_on_stdout_lists_closed_ports(
+    fake_network: Callable[..., Any], fake_dns: Callable[..., Any], fixed_now: Any
+) -> None:
+    net = fake_network({("127.0.0.1", 22): None, ("127.0.0.1", 81): TimeoutError})
+    argv = ["-p", "22,23,81", "--format", "csv", "127.0.0.1"]
+    result = _csv_main(argv, net=net, fake_dns=fake_dns, fixed_now=fixed_now)
+    assert result.code == 0
+    assert result.err == ""
+    assert result.out == (
+        CSV_HEADER
+        + "127.0.0.1,127.0.0.1,22,open,250.000,,,,\n"
+        + "127.0.0.1,127.0.0.1,23,closed,250.000,,,,\n"
+        + "127.0.0.1,127.0.0.1,81,filtered,250.000,,,,\n"
+    )
+    again = _csv_main(
+        [*argv[:-1], "--show-closed", argv[-1]], net=net, fake_dns=fake_dns, fixed_now=fixed_now
+    )
+    assert again.out == result.out
+
+
+def test_csv_report_with_unresolved_target_and_error(
+    fake_network: Callable[..., Any], fake_dns: Callable[..., Any], fixed_now: Any
+) -> None:
+    net = fake_network({("127.0.0.1", 80): OSError(5, "=cmd|' /C calc'!A0, \"x\"")})
+    argv = ["-p", "80", "--format", "csv", "missing.test", "127.0.0.1"]
+    result = _csv_main(argv, net=net, fake_dns=fake_dns, fixed_now=fixed_now)
+    assert result.code == 0
+    lines = result.out.splitlines()
+    assert lines[0] + "\n" == CSV_HEADER
+    assert lines[1].startswith("missing.test,,,unresolved,,")
+    assert lines[2] == (
+        '127.0.0.1,127.0.0.1,80,error,250.000,OSError,"\'=cmd|\' /C calc\'!A0, ""x""",5,'
+    )
+
+
+def test_csv_report_file_is_written_with_lf_and_reported(
+    fake_network: Callable[..., Any], fake_dns: Callable[..., Any], fixed_now: Any, work_dir: Path
+) -> None:
+    net = fake_network({("127.0.0.1", 22): None})
+    argv = ["-p", "22,23", "--format", "csv", "127.0.0.1"]
+    printed = _csv_main(argv, net=net, fake_dns=fake_dns, fixed_now=fixed_now).out
+    argv[0:0] = ["-o", "scan.csv"]
+    result = _csv_main(argv, net=net, fake_dns=fake_dns, fixed_now=fixed_now)
+    assert result.code == 0
+    assert result.out == ""
+    target = work_dir / "reports" / "scan.csv"
+    data = target.read_bytes()
+    assert data == printed.encode("ascii")
+    assert b"\r" not in data
+    _assert_reported_destination(result.err, target)
+
+
+def test_csv_report_requires_force_and_replaces_atomically(
+    run: Callable[..., Run], fake_network: Callable[..., Any], work_dir: Path
+) -> None:
+    reports = work_dir / "reports"
+    reports.mkdir()
+    existing = reports / "scan.csv"
+    existing.write_text("previous\n", encoding="utf-8")
+    net = fake_network()
+    result = run(["-p", "80", "--format", "csv", "-o", "scan.csv", "127.0.0.1"], net=net)
+    assert result.code == 2
+    assert "already exists; use --force" in result.err
+    assert net.connects == []
+    assert existing.read_text(encoding="utf-8") == "previous\n"
+    result = run(["-p", "80", "--format", "csv", "--force", "-o", "scan.csv", "127.0.0.1"])
+    assert result.code == 0
+    assert existing.read_bytes().startswith(CSV_HEADER.encode("ascii"))
+    assert sorted(p.name for p in reports.iterdir()) == ["scan.csv"]  # no temp files left
+
+
+def test_csv_report_path_outside_reports_rejected(
+    run: Callable[..., Run], fake_network: Callable[..., Any], work_dir: Path
+) -> None:
+    net = fake_network()
+    outside = work_dir / "elsewhere.csv"
+    result = run(["-p", "80", "--format", "csv", "-o", str(outside), "127.0.0.1"], net=net)
+    assert result.code == 2
+    assert net.connects == []
+    assert not outside.exists()
+    assert not (work_dir / "reports").exists()
+
+
+def test_csv_symlinked_directory_escape_rejected(
+    run: Callable[..., Run], fake_network: Callable[..., Any], work_dir: Path
+) -> None:
+    outside = work_dir / "outside"
+    outside.mkdir()
+    (work_dir / "reports").mkdir()
+    _make_symlink(work_dir / "reports" / "link", outside, directory=True)
+    net = fake_network()
+    result = run(["-p", "80", "--format", "csv", "-o", "link/r.csv", "127.0.0.1"], net=net)
+    assert result.code == 2
+    assert list(outside.iterdir()) == []
+    assert net.connects == []
+
+
+def test_csv_symlinked_file_rejected_even_with_force(
+    run: Callable[..., Run], work_dir: Path
+) -> None:
+    victim = work_dir / "victim.csv"
+    victim.write_text("do not touch\n", encoding="utf-8")
+    (work_dir / "reports").mkdir()
+    _make_symlink(work_dir / "reports" / "r.csv", victim, directory=False)
+    result = run(["-p", "80", "--format", "csv", "--force", "-o", "r.csv", "127.0.0.1"])
+    assert result.code == 2
+    assert victim.read_text(encoding="utf-8") == "do not touch\n"
+
+
+@pytest.mark.parametrize("output", [None, "bad.csv"])
+def test_csv_non_finite_elapsed_exits_1_without_a_file(
+    output: str | None,
+    fake_network: Callable[..., Any],
+    fake_dns: Callable[..., Any],
+    fixed_now: Any,
+    work_dir: Path,
+) -> None:
+    argv = ["-p", "22,23", "--format", "csv", "127.0.0.1"]
+    if output is not None:
+        argv[0:0] = ["-o", output]
+    clock = _ListClock(0.0, 0.001, 0.0, math.inf)  # the second probe takes forever
+    result = _csv_main(
+        argv, net=fake_network(), fake_dns=fake_dns, fixed_now=fixed_now, clock=clock
+    )
+    assert result.code == 1
+    assert result.out == ""
+    assert result.err == "netsentinel: error: cannot write CSV report: elapsed_ms is not finite\n"
+    assert not (work_dir / "reports").exists()
+
+
+def test_csv_negative_elapsed_is_written_unprefixed(
+    fake_network: Callable[..., Any], fake_dns: Callable[..., Any], fixed_now: Any
+) -> None:
+    clock = _ListClock(10.0, 9.75)  # a clock that goes backwards
+    argv = ["-p", "22", "--format", "csv", "127.0.0.1"]
+    result = _csv_main(
+        argv, net=fake_network(), fake_dns=fake_dns, fixed_now=fixed_now, clock=clock
+    )
+    assert result.code == 0
+    assert result.out == CSV_HEADER + "127.0.0.1,127.0.0.1,22,closed,-250.000,,,,\n"
+    clock = _ListClock(10.0, 9.75)
+    argv = ["-p", "22", "--format", "json", "127.0.0.1"]
+    data = json.loads(
+        _csv_main(argv, net=fake_network(), fake_dns=fake_dns, fixed_now=fixed_now, clock=clock).out
+    )
+    assert data["results"][0]["elapsed_ms"] == -250.0
+
+
+def test_csv_invalid_error_code_exits_1_without_a_file(
+    run: Callable[..., Run], fake_network: Callable[..., Any], work_dir: Path
+) -> None:
+    # A bool errno survives ErrorInfo.from_exception; JSON writes it, CSV refuses it.
+    net = fake_network({("127.0.0.1", 80): OSError(True, "odd")})
+    result = run(["-p", "80", "--format", "csv", "-o", "r.csv", "127.0.0.1"], net=net)
+    assert result.code == 1
+    assert (
+        result.err == "netsentinel: error: cannot write CSV report: errno is not a whole number\n"
+    )
+    assert not (work_dir / "reports").exists()
+    assert run(["-p", "80", "--format", "json", "127.0.0.1"], net=net).code == 0
+
+
+def test_csv_partial_report_after_ctrl_c(
+    fake_network: Callable[..., Any], fake_dns: Callable[..., Any], fixed_now: Any, work_dir: Path
+) -> None:
+    net = fake_network({("127.0.0.1", 22): None, ("127.0.0.1", 80): KeyboardInterrupt})
+    argv = ["-p", "22,80", "--format", "csv", "-o", "partial.csv", "127.0.0.1"]
+    result = _csv_main(argv, net=net, fake_dns=fake_dns, fixed_now=fixed_now)
+    assert result.code == 130
+    assert result.out == ""
+    text = (work_dir / "reports" / "partial.csv").read_text(encoding="ascii")
+    assert text == CSV_HEADER + "127.0.0.1,127.0.0.1,22,open,250.000,,,,\n"  # no metadata
+
+
+def test_csv_invalid_partial_report_after_ctrl_c_writes_nothing(
+    fake_network: Callable[..., Any],
+    fake_dns: Callable[..., Any],
+    fixed_now: Any,
+    work_dir: Path,
+) -> None:
+    net = fake_network({("127.0.0.1", 80): KeyboardInterrupt})
+    clock = _ListClock(0.0, math.nan, 0.0)  # port 80 reads the clock once, then Ctrl+C
+    argv = ["-p", "22,80", "--format", "csv", "-o", "partial.csv", "127.0.0.1"]
+    result = _csv_main(argv, net=net, fake_dns=fake_dns, fixed_now=fixed_now, clock=clock)
+    assert result.code == 130
+    assert result.err == (
+        "netsentinel: interrupted; reporting partial results\n"
+        "netsentinel: error: cannot write CSV report: elapsed_ms is not finite\n"
+    )
+    assert not (work_dir / "reports").exists()

@@ -3,17 +3,42 @@
 Functions return strings or write to a stream supplied by the caller; nothing
 here prints or opens files. All output is ASCII, so it cannot fail on a legacy
 Windows code page or when redirected.
+
+A CSV report is rendered completely, every value checked, before anything is
+returned: a value that cannot be written safely raises ``ReportError`` and no
+partial report exists.
 """
 
+import csv
+import io
 import json
+import math
 from typing import TextIO
 
 from netsentinel import __version__
 from netsentinel.errors import ReportError
-from netsentinel.models import ScanResult, ScanStatus, ScanSummary
+from netsentinel.models import ErrorInfo, ScanResult, ScanStatus, ScanSummary
 
 SCHEMA_VERSION = 1
-FORMATS = ("text", "json")
+FORMATS = ("text", "json", "csv")
+
+CSV_COLUMNS = (
+    "target",
+    "address",
+    "port",
+    "status",
+    "elapsed_ms",
+    "error_type",
+    "error_message",
+    "errno",
+    "winerror",
+)
+# A text cell whose first character (after leading spaces) is one of these
+# could be read as a formula by a spreadsheet. Tab, CR and LF cannot survive
+# sanitize_ascii; they are listed so the guard does not depend on that.
+_FORMULA_TRIGGERS = frozenset("=+-@\t\r\n")
+_MIN_PORT = 1
+_MAX_PORT = 65535
 
 _HEADERS = ("TARGET", "ADDRESS", "PORT", "STATUS", "DETAIL")
 
@@ -118,12 +143,110 @@ def format_json(summary: ScanSummary) -> str:
     return json.dumps(to_json_obj(summary), ensure_ascii=True, indent=2, allow_nan=False) + "\n"
 
 
+def _csv_error(column: str, problem: str) -> ReportError:
+    return ReportError(f"cannot write CSV report: {column} {problem}")
+
+
+def _guard_formula(cell: str) -> str:
+    """Prefix ``'`` if a spreadsheet could read ``cell`` as a formula."""
+    if cell.lstrip(" ")[:1] in _FORMULA_TRIGGERS:
+        return "'" + cell
+    return cell
+
+
+def _csv_text(value: object, column: str, *, optional: bool = False) -> str:
+    """A text cell: exact ``str`` only, sanitized to ASCII, then guarded."""
+    if value is None and optional:
+        return ""
+    if type(value) is not str:
+        raise _csv_error(column, "is not text")
+    return _guard_formula(sanitize_ascii(value))
+
+
+def _csv_int(value: object, column: str, *, port: bool = False) -> str:
+    """An integer cell: exact ``int`` only (never ``bool``); never guarded."""
+    if value is None:
+        return ""
+    if type(value) is not int:
+        raise _csv_error(column, "is not a whole number")
+    if port and not _MIN_PORT <= value <= _MAX_PORT:
+        raise _csv_error(column, f"is outside {_MIN_PORT}-{_MAX_PORT}")
+    try:
+        return str(value)
+    except ValueError as exc:  # more digits than Python will convert
+        raise _csv_error(column, "is too large") from exc
+
+
+def _csv_elapsed(value: object) -> str:
+    """The ``elapsed_ms`` cell: a finite number with exactly 3 decimals.
+
+    Only exact ``int`` and ``float`` are accepted. The value is converted to
+    ``float`` first, so whole numbers beyond 2**53 lose precision. The cell
+    always matches ``-?[0-9]+\\.[0-9]{3}``, keeps a negative sign (including
+    ``-0.000``) and is never prefixed with ``'``.
+    """
+    if value is None:
+        return ""
+    if type(value) is not int and type(value) is not float:
+        raise _csv_error("elapsed_ms", "is not a number")
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise _csv_error("elapsed_ms", "is too large") from exc
+    if not math.isfinite(number):
+        raise _csv_error("elapsed_ms", "is not finite")
+    return f"{number:.3f}"
+
+
+def _csv_row(result: object) -> tuple[str, ...]:
+    if type(result) is not ScanResult:
+        raise _csv_error("result", "is not a scan result")
+    if type(result.status) is not ScanStatus:
+        raise _csv_error("status", "is not a scan status")
+    error = result.error
+    if error is not None and type(error) is not ErrorInfo:
+        raise _csv_error("error", "is not error information")
+    return (
+        _csv_text(result.target, "target"),
+        _csv_text(result.address, "address", optional=True),
+        _csv_int(result.port, "port", port=True),
+        _csv_text(result.status.value, "status"),
+        _csv_elapsed(result.elapsed_ms),
+        "" if error is None else _csv_text(error.type_name, "error_type"),
+        "" if error is None else _csv_text(error.message, "error_message"),
+        "" if error is None else _csv_int(error.errno, "errno"),
+        "" if error is None else _csv_int(error.winerror, "winerror"),
+    )
+
+
+def format_csv(summary: ScanSummary) -> str:
+    """Render every result as CSV: a header row, then one row per result.
+
+    Closed results are included and there are no metadata rows. Lines end in
+    ``\\n``. Every row is checked before any output is produced.
+
+    Raises:
+        ReportError: if any value cannot be written safely.
+    """
+    if type(summary.results) is not tuple:
+        raise _csv_error("results", "are not a tuple")
+    rows = [CSV_COLUMNS, *(_csv_row(result) for result in summary.results)]
+    buffer = io.StringIO()
+    csv.writer(buffer, lineterminator="\n").writerows(rows)
+    return buffer.getvalue()
+
+
 def render(summary: ScanSummary, fmt: str, *, show_closed: bool = False) -> str:
-    """Render ``summary`` in the named format (``text`` or ``json``)."""
+    """Render ``summary`` in the named format (``text``, ``json`` or ``csv``).
+
+    ``show_closed`` only affects text; JSON and CSV always list every result.
+    """
     if fmt == "text":
         return format_text(summary, show_closed=show_closed)
     if fmt == "json":
         return format_json(summary)
+    if fmt == "csv":
+        return format_csv(summary)
     raise ReportError(f"unsupported report format: {sanitize_ascii(str(fmt))}")
 
 

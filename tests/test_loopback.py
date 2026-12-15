@@ -20,7 +20,10 @@ platform answers with a reset, which is ``closed``.
 import contextlib
 import io
 import json
+import os
 import socket
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -263,3 +266,39 @@ def test_concurrent_scan_over_loopback_matches_one_worker(
         **dict.fromkeys(closed, "closed"),
     }
     assert not [t for t in threading.enumerate() if t.name.startswith("netsentinel-probe")]
+
+
+@pytest.mark.subprocess
+def test_csv_on_stdout_uses_the_platform_line_ending_once() -> None:
+    """A real ``python -m netsentinel`` child process writes CSV to a pipe.
+
+    The report itself uses LF; stdout's text layer may translate that to the
+    platform line ending, but never into a doubled CR (``\\r\\r\\n``).
+    """
+    src = Path(__file__).resolve().parents[1] / "src"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(src) + (os.pathsep + env["PYTHONPATH"] if "PYTHONPATH" in env else "")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    for name in ("PYTHONIOENCODING", "PYTHONUTF8"):
+        env.pop(name, None)
+    with _closed_port(socket.AF_INET) as closed:
+        options = ["-p", str(closed), "--timeout", "5", "--format", "csv", "127.0.0.1"]
+        result = subprocess.run(
+            [sys.executable, "-m", "netsentinel", *options],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=60,
+            env=env,
+            check=False,
+        )
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == b""
+    data = result.stdout
+    assert b"\r\r\n" not in data
+    lines = data.split(os.linesep.encode("ascii"))
+    assert lines[-1] == b""
+    assert (
+        lines[0] == b"target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror"
+    )
+    assert lines[1].startswith(f"127.0.0.1,127.0.0.1,{closed},closed,".encode("ascii"))
+    assert len(lines) == 3
