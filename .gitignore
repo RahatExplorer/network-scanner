@@ -13,10 +13,11 @@ __pycache__/
 .DS_Store
 Thumbs.db
 
-# Generated reports
-reports/*.txt
-reports/*.csv
-reports/*.json
+# Generated reports, including temporary files left by an interrupted write
+reports/
+
+# Built distributions (python -m build)
+/dist/
 # Local AI agent configurations
 .agents/
 .claude/

@@ -4,12 +4,19 @@ A Python TCP network scanner built for learning cybersecurity fundamentals.
 
 ## Status
 
-🚧 Project setup completed.
+**NetSentinel** 0.1.0 (alpha), an installable `netsentinel` package with a
+`netsentinel` command. Phases 1-3 are complete and merged:
 
-Phase 1 (package foundation) of **NetSentinel** is complete: the scanner has
-been rebuilt as the `netsentinel` package under `src/`. Phase 2 hardening
-(stricter input validation, DNS and IPv6 safety fixes and boundary tests) is
-implemented and under review; it adds no new scanning features.
+- Phase 1: the original script rebuilt as a package under `src/`.
+- Phase 2: hardening (stricter input validation, DNS and IPv6 safety fixes
+  and boundary tests).
+- Phase 3: CIDR targets, rate limiting, bounded concurrent probing
+  (`--workers`) and CSV reports.
+
+NetSentinel is a TCP connect scanner only: it reports whether each port
+accepted a connection. It does not identify services, read banners or
+discover hosts. It is not published on PyPI; install it from a checkout of
+this repository.
 
 ## Responsible use
 
@@ -25,16 +32,63 @@ private ones is always refused, even with `--allow-public`.
 - Python 3.13 or newer
 - No runtime dependencies (standard library only)
 
+## Installation
+
+Install into a virtual environment from a checkout of this repository
+(Windows PowerShell shown; on Linux and macOS activate with
+`source .venv/bin/activate`):
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install .
+netsentinel --version
+```
+
+This installs the `netsentinel` command and the `netsentinel` package. It
+installs no runtime dependencies; pip downloads the build backend
+(Hatchling) from PyPI to build the package.
+
 ## Usage
 
-From a source checkout (no installation needed):
+### Installed
+
+After installation (see above, with the virtual environment activated), use
+the `netsentinel` command:
+
+```powershell
+netsentinel -p '22,80,443' 127.0.0.1
+netsentinel -4 -p 1-1024 --format json -o report.json localhost
+netsentinel -p 1-1024 --format csv -o scan.csv 10.0.0.0/30
+netsentinel --help
+```
+
+`python -m netsentinel` takes the same arguments in the installed
+environment, for example `python -m netsentinel --version`.
+
+In PowerShell, quote port lists that contain commas (`-p '22,80,443'`):
+unquoted, PowerShell splits them into separate arguments.
+
+### From a source checkout, without installing
+
+The `netsentinel` command exists only after installation. Without
+installing, run the package with `python -m netsentinel` from the
+repository root, with `src` on the import path.
+
+Windows PowerShell (`PYTHONPATH` stays set for the rest of the session;
+remove it with `Remove-Item Env:PYTHONPATH`):
 
 ```powershell
 $env:PYTHONPATH = "src"
-python -m netsentinel -p 22,80,443 127.0.0.1
-python -m netsentinel -4 -p 1-1024 --format json -o report.json localhost
-python -m netsentinel -p 1-1024 --format csv -o scan.csv 10.0.0.0/30
+python -m netsentinel -p '22,80,443' 127.0.0.1
 python -m netsentinel --help
+```
+
+Linux and macOS (the variable applies only to that one command):
+
+```sh
+PYTHONPATH=src python3 -m netsentinel -p 22,80,443 127.0.0.1
+PYTHONPATH=src python3 -m netsentinel --help
 ```
 
 ```text
@@ -201,10 +255,35 @@ without it nothing is printed.
 
 ## Development
 
+Install the package in editable mode with the development tools, at the
+exact versions CI uses:
+
 ```powershell
-python -m pip install -e ".[dev]"
+python -m pip install -e ".[dev]" -c .github/ci-constraints.txt
+python -m ruff check .
+python -m ruff format --check .
+python -m mypy --strict
 python -m pytest
 ```
+
+Without the constraints file pip installs the newest tool releases, which
+may report different results from CI.
+
+To check the package build as CI does, install the pinned build tools, build
+the sdist and wheel into `dist/` and point the packaging tests at them:
+
+```powershell
+python -m pip install -c .github/ci-constraints.txt build hatchling
+python -m build --no-isolation --outdir dist .
+$env:NETSENTINEL_DIST_DIR = "dist"
+python -m pytest tests/test_packaging.py
+```
+
+The packaging tests check the files in the sdist and wheel (including
+`py.typed`) and their metadata, then install the wheel into a fresh virtual
+environment without network access and run `netsentinel` and
+`python -m netsentinel` from outside the checkout. Without
+`NETSENTINEL_DIST_DIR` those tests are skipped.
 
 The unit tests use fake sockets and fake DNS. Tests marked `loopback` open
 real sockets bound only to `127.0.0.1` and `::1` (IPv6 tests are skipped when
@@ -212,8 +291,9 @@ real sockets bound only to `127.0.0.1` and `::1` (IPv6 tests are skipped when
 No test contacts a LAN or public address.
 
 Continuous integration (`.github/workflows/ci.yml`) runs Ruff lint, the Ruff
-format check, strict mypy and the full test suite with branch coverage on
-Linux, macOS and Windows with Python 3.13. It uses a read-only token, no
+format check, strict mypy, the package build and the full test suite with
+branch coverage, including the packaging tests above, on Linux, macOS and
+Windows with Python 3.13. It uses a read-only token, no
 repository secrets, actions pinned to commit SHAs, and the exact tool
 versions in `.github/ci-constraints.txt`. CI runs no scans: like the local
 suite, it uses only fakes and the loopback addresses.

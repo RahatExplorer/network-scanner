@@ -1,4 +1,9 @@
-# Lint, type-check and test NetSentinel on Linux, macOS and Windows.
+# Lint, type-check, test and package NetSentinel on Linux, macOS and Windows.
+#
+# The sdist and wheel are built with pinned tools, and the wheel is installed
+# into a fresh virtual environment outside the checkout and run from there
+# (tests/test_packaging.py, enabled by NETSENTINEL_DIST_DIR). Nothing is
+# uploaded or published.
 #
 # Security notes:
 # - The token is read-only and no repository secrets are used.
@@ -86,7 +91,30 @@ jobs:
       - name: Mypy (strict)
         run: python -m mypy --strict
 
+      # --no-isolation makes the build use the pinned build and hatchling
+      # installed here instead of the newest release from PyPI. The sdist is
+      # built first and the wheel is built from it, so a file missing from the
+      # sdist also breaks the wheel. Output goes outside the checkout.
+      - name: Install pinned build tools
+        run: >-
+          python -m pip install --only-binary=:all:
+          -c .github/ci-constraints.txt
+          build hatchling
+
+      # The path comes from the same runner.temp expression as
+      # NETSENTINEL_DIST_DIR below, substituted before any shell runs, so it
+      # does not depend on the shell's variable syntax. Single quotes keep a
+      # Windows path's backslashes literal in bash and PowerShell alike.
+      - name: Build sdist and wheel
+        run: python -m build --no-isolation --outdir '${{ runner.temp }}/dist' .
+
+      # With NETSENTINEL_DIST_DIR set, tests/test_packaging.py checks the
+      # contents and metadata of the built files and installs the wheel into a
+      # fresh virtual environment (offline, no PYTHONPATH) to run the
+      # netsentinel command from outside the checkout. Without it those
+      # tests are skipped, as in a plain local run.
       - name: Pytest with branch coverage
         env:
           NETSENTINEL_REQUIRE_SYMLINKS: ${{ matrix.require_symlinks }}
+          NETSENTINEL_DIST_DIR: ${{ runner.temp }}/dist
         run: python -m pytest --cov --cov-branch --cov-report=term-missing
