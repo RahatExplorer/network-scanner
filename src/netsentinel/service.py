@@ -25,12 +25,18 @@ Order is a security property:
 -4/-6 filter and the probe limit; it never creates a socket) builds an
 immutable ``_ScanPlan``, and ``_execute_plan`` scans exactly what the plan
 holds (step 4).
+
+After probing, every OPEN result gets the conventional service name for its
+port number from ``known_ports`` (``_name_services``), including the results
+of an interrupted scan. This is a lookup only: it creates no socket and
+never changes a result's status or any other field.
 """
 
+import dataclasses
 import ipaddress
 import logging
 import socket
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -50,6 +56,7 @@ from netsentinel.errors import (
     TargetSpecError,
     ValidationError,
 )
+from netsentinel.known_ports import conventional_service
 from netsentinel.models import (
     ErrorInfo,
     HostName,
@@ -416,6 +423,20 @@ def _plan_scan(request: ScanRequest, deps: ScanDeps) -> _ScanPlan:
     )
 
 
+def _name_services(results: Sequence[ScanResult]) -> tuple[ScanResult, ...]:
+    """Add the conventional service name to each OPEN result.
+
+    Only OPEN results with a port are looked up; every other result, and
+    every field other than ``service``, is returned unchanged, in order.
+    """
+    return tuple(
+        dataclasses.replace(result, service=conventional_service(result.port))
+        if result.status is ScanStatus.OPEN and result.port is not None
+        else result
+        for result in results
+    )
+
+
 def _execute_plan(plan: _ScanPlan, deps: ScanDeps, now: Callable[[], datetime]) -> ScanSummary:
     """Step 5: connect only to the stored addresses, in plan order.
 
@@ -450,7 +471,7 @@ def _execute_plan(plan: _ScanPlan, deps: ScanDeps, now: Callable[[], datetime]) 
         partial = ScanSummary(
             started_at=plan.started_at,
             finished_at=now(),
-            results=tuple(results),
+            results=_name_services(results),
             interrupted=True,
             skipped=plan.skipped,
         )
@@ -459,7 +480,7 @@ def _execute_plan(plan: _ScanPlan, deps: ScanDeps, now: Callable[[], datetime]) 
     return ScanSummary(
         started_at=plan.started_at,
         finished_at=now(),
-        results=tuple(results),
+        results=_name_services(results),
         skipped=plan.skipped,
     )
 
@@ -489,7 +510,7 @@ def _execute_concurrently(
     summary = ScanSummary(
         started_at=plan.started_at,
         finished_at=now(),
-        results=outcome.results,
+        results=_name_services(outcome.results),
         interrupted=outcome.interrupt is not None,
         skipped=plan.skipped,
     )

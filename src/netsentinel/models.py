@@ -5,7 +5,7 @@ import socket
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Self
+from typing import Final, Self
 
 type IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
@@ -103,9 +103,18 @@ class Target:
     addresses: tuple[ResolvedAddress, ...]
 
 
+# How ``ScanResult.service`` was obtained. Only port-number inference exists.
+SERVICE_BASIS_PORT: Final = "port"
+
+
 @dataclass(frozen=True, slots=True)
 class ScanResult:
-    """Result of one probe, or of a target that could not be resolved."""
+    """Result of one probe, or of a target that could not be resolved.
+
+    ``service`` is the conventional service name for an OPEN port's number
+    (see ``netsentinel.known_ports``), or ``None``. It is inferred from the
+    port number alone; nothing confirms which application is listening.
+    """
 
     target: str
     address: str | None
@@ -113,6 +122,7 @@ class ScanResult:
     status: ScanStatus
     elapsed_ms: float | None = None
     error: ErrorInfo | None = None
+    service: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -122,6 +132,8 @@ class ScanResult:
             "status": str(self.status),
             "elapsed_ms": None if self.elapsed_ms is None else round(self.elapsed_ms, 3),
             "error": None if self.error is None else self.error.to_dict(),
+            "service": self.service,
+            "service_basis": None if self.service is None else SERVICE_BASIS_PORT,
         }
 
 

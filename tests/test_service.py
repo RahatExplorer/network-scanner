@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from netsentinel import service
+from netsentinel import scanner, service
 from netsentinel.config import ScanConfig
 from netsentinel.errors import (
     NoResolvableTargets,
@@ -812,3 +812,135 @@ def test_stages_are_not_public_api() -> None:
         assert not hasattr(service, name)
     for name in ("_plan_scan", "_execute_plan", "_ScanPlan"):
         assert hasattr(service, name)
+
+
+# --- port-based service names (P4.1.1) ----------------------------------------------
+
+_SERVICE_PORTS = (22, 25, 80, 443, 47001)
+
+
+def _service_network(fake_network: Callable[..., Any]) -> Any:
+    """22 open (ssh), 25 closed, 80 filtered, 443 error, 47001 open without a name."""
+    return fake_network(
+        {
+            ("10.0.0.5", 22): None,
+            ("10.0.0.5", 80): TimeoutError,
+            ("10.0.0.5", 443): OSError(113, "No route to host"),
+            ("10.0.0.5", 47001): None,
+        }
+    )
+
+
+_EXPECTED_SERVICES = [
+    ("10.0.0.5", 22, ScanStatus.OPEN, "ssh"),
+    ("10.0.0.5", 25, ScanStatus.CLOSED, None),
+    ("10.0.0.5", 80, ScanStatus.FILTERED, None),
+    ("10.0.0.5", 443, ScanStatus.ERROR, None),
+    ("10.0.0.5", 47001, ScanStatus.OPEN, None),
+    ("missing.test", None, ScanStatus.UNRESOLVED, None),
+]
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_only_open_results_get_a_port_based_service_name(
+    fake_dns: Callable[..., Any], fake_network: Callable[..., Any], workers: int
+) -> None:
+    net = _service_network(fake_network)
+    request = ScanRequest(
+        ("10.0.0.5", "missing.test"), _SERVICE_PORTS, ScanConfig(rate=100, workers=workers)
+    )
+    summary = run_scan(request, _deps(fake_dns(), net))
+    assert [(r.target, r.port, r.status, r.service) for r in summary.results] == (
+        _EXPECTED_SERVICES
+    )
+    # The error row keeps its error details; naming changes nothing else.
+    assert summary.results[3].error is not None
+    assert summary.results[3].error.errno == 113
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_service_naming_creates_no_extra_socket(
+    fake_dns: Callable[..., Any], fake_network: Callable[..., Any], workers: int
+) -> None:
+    net = _service_network(fake_network)
+    request = ScanRequest(("10.0.0.5",), _SERVICE_PORTS, ScanConfig(rate=100, workers=workers))
+    run_scan(request, _deps(fake_dns(), net))
+    assert len(net.sockets) == len(_SERVICE_PORTS)
+    assert sorted(port for _ip, port in net.endpoints) == list(_SERVICE_PORTS)
+    assert all(sock.closed for sock in net.sockets)
+
+
+def test_service_names_do_not_change_any_other_field(
+    fake_network: Callable[..., Any], fake_clock: Callable[..., Any]
+) -> None:
+    """Pipeline rows equal the probe layer's own rows, apart from ``service``."""
+    request = ScanRequest(("10.0.0.5",), _SERVICE_PORTS)
+    summary = run_scan(
+        request, ScanDeps(socket_factory=_service_network(fake_network), clock=fake_clock())
+    )
+    plan = service._plan_scan(request, ScanDeps())
+    probed = scanner.scan(
+        [item for item in plan.items if isinstance(item, Target)],
+        plan.ports,
+        timeout=plan.timeout,
+        socket_factory=_service_network(fake_network),
+        clock=fake_clock(),
+    )
+    assert all(result.service is None for result in probed)  # the probe layer names nothing
+    assert tuple(dataclasses.replace(r, service=None) for r in summary.results) == probed
+    assert [r.service for r in summary.results] == ["ssh", None, None, None, None]
+
+
+def test_name_services_only_touches_open_results_with_a_port() -> None:
+    closed = ScanResult("t", "10.0.0.5", 22, ScanStatus.CLOSED, 1.0)
+    unresolved = ScanResult("t", None, None, ScanStatus.UNRESOLVED)
+    portless_open = ScanResult("t", "10.0.0.5", None, ScanStatus.OPEN)
+    open_ssh = ScanResult("t", "10.0.0.5", 22, ScanStatus.OPEN, 1.0)
+    named = service._name_services([closed, unresolved, portless_open, open_ssh])
+    assert named[0] is closed
+    assert named[1] is unresolved
+    assert named[2] is portless_open
+    assert named[3] == dataclasses.replace(open_ssh, service="ssh")
+    assert service._name_services([]) == ()
+
+
+def test_interrupted_sequential_scan_names_its_completed_open_results(
+    fake_network: Callable[..., Any],
+) -> None:
+    net = fake_network({("10.0.0.5", 22): None, ("10.0.0.5", 80): KeyboardInterrupt})
+    with pytest.raises(ScanInterrupted) as info:
+        run_scan(ScanRequest(("10.0.0.5",), (22, 25, 80)), _deps(net=net))
+    partial = info.value.summary
+    assert partial.interrupted
+    assert [(r.port, r.status, r.service) for r in partial.results] == [
+        (22, ScanStatus.OPEN, "ssh"),
+        (25, ScanStatus.CLOSED, None),
+    ]
+
+
+def test_interrupted_concurrent_scan_names_its_completed_open_results(
+    fake_network: Callable[..., Any],
+) -> None:
+    net = fake_network({("10.0.0.5", 22): None, ("10.0.0.5", 80): KeyboardInterrupt})
+    request = ScanRequest(("10.0.0.5",), (22, 25, 80), ScanConfig(rate=100, workers=2))
+    with pytest.raises(ScanInterrupted) as info:
+        run_scan(request, _deps(net=net))
+    partial = info.value.summary
+    assert partial.interrupted
+    assert partial.results  # port 22 starts first and always completes
+    for result in partial.results:
+        expected = "ssh" if result.status is ScanStatus.OPEN else None
+        assert result.service == expected
+    assert partial.results[0].port == 22
+
+
+def test_service_naming_never_uses_the_os_services_database(
+    fake_network: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def forbidden(*_args: object) -> str:
+        raise AssertionError("the OS services database was used")
+
+    monkeypatch.setattr(socket, "getservbyport", forbidden)
+    net = fake_network({("10.0.0.5", 22): None})
+    summary = run_scan(ScanRequest(("10.0.0.5",), (22,)), _deps(net=net))
+    assert summary.results[0].service == "ssh"

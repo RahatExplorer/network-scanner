@@ -1540,7 +1540,10 @@ def test_valid_posix_path_reaches_the_disk_checks(monkeypatch: pytest.MonkeyPatc
 
 # --- CSV reports -------------------------------------------------------------------
 
-CSV_HEADER = "target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror\n"
+CSV_HEADER = (
+    "target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror,"
+    "service,service_basis\n"
+)
 
 
 def _csv_main(
@@ -1597,9 +1600,9 @@ def test_csv_report_on_stdout_lists_closed_ports(
     assert result.err == ""
     assert result.out == (
         CSV_HEADER
-        + "127.0.0.1,127.0.0.1,22,open,250.000,,,,\n"
-        + "127.0.0.1,127.0.0.1,23,closed,250.000,,,,\n"
-        + "127.0.0.1,127.0.0.1,81,filtered,250.000,,,,\n"
+        + "127.0.0.1,127.0.0.1,22,open,250.000,,,,,ssh,port\n"
+        + "127.0.0.1,127.0.0.1,23,closed,250.000,,,,,,\n"
+        + "127.0.0.1,127.0.0.1,81,filtered,250.000,,,,,,\n"
     )
     again = _csv_main(
         [*argv[:-1], "--show-closed", argv[-1]], net=net, fake_dns=fake_dns, fixed_now=fixed_now
@@ -1618,7 +1621,7 @@ def test_csv_report_with_unresolved_target_and_error(
     assert lines[0] + "\n" == CSV_HEADER
     assert lines[1].startswith("missing.test,,,unresolved,,")
     assert lines[2] == (
-        '127.0.0.1,127.0.0.1,80,error,250.000,OSError,"\'=cmd|\' /C calc\'!A0, ""x""",5,'
+        '127.0.0.1,127.0.0.1,80,error,250.000,OSError,"\'=cmd|\' /C calc\'!A0, ""x""",5,,,'
     )
 
 
@@ -1726,7 +1729,7 @@ def test_csv_negative_elapsed_is_written_unprefixed(
         argv, net=fake_network(), fake_dns=fake_dns, fixed_now=fixed_now, clock=clock
     )
     assert result.code == 0
-    assert result.out == CSV_HEADER + "127.0.0.1,127.0.0.1,22,closed,-250.000,,,,\n"
+    assert result.out == CSV_HEADER + "127.0.0.1,127.0.0.1,22,closed,-250.000,,,,,,\n"
     clock = _ListClock(10.0, 9.75)
     argv = ["-p", "22", "--format", "json", "127.0.0.1"]
     data = json.loads(
@@ -1758,7 +1761,7 @@ def test_csv_partial_report_after_ctrl_c(
     assert result.code == 130
     assert result.out == ""
     text = (work_dir / "reports" / "partial.csv").read_text(encoding="ascii")
-    assert text == CSV_HEADER + "127.0.0.1,127.0.0.1,22,open,250.000,,,,\n"  # no metadata
+    assert text == CSV_HEADER + "127.0.0.1,127.0.0.1,22,open,250.000,,,,,ssh,port\n"  # no metadata
 
 
 def test_csv_invalid_partial_report_after_ctrl_c_writes_nothing(
@@ -1777,3 +1780,70 @@ def test_csv_invalid_partial_report_after_ctrl_c_writes_nothing(
         "netsentinel: error: cannot write CSV report: elapsed_ms is not finite\n"
     )
     assert not (work_dir / "reports").exists()
+
+
+# --- port-based service names (P4.1.1) ----------------------------------------------
+
+
+def test_text_report_shows_port_based_service_names_with_the_inference_note(
+    fake_network: Callable[..., Any], fake_dns: Callable[..., Any], fixed_now: Any
+) -> None:
+    net = fake_network({("127.0.0.1", 22): None, ("127.0.0.1", 47001): None})
+    argv = ["-p", "22,23,47001", "--show-closed", "127.0.0.1"]
+    result = _csv_main(argv, net=net, fake_dns=fake_dns, fixed_now=fixed_now)
+    assert result.code == 0
+    lines = result.out.splitlines()
+    assert "TARGET     ADDRESS    PORT   STATUS  SERVICE  DETAIL" in lines
+    assert "127.0.0.1  127.0.0.1  22     open    ssh" in lines
+    assert "127.0.0.1  127.0.0.1  23     closed" in lines  # closed: no name
+    assert "127.0.0.1  127.0.0.1  47001  open" in lines  # open, but no known name
+    assert lines[-1] == (
+        "Service names are inferred from the port number only; "
+        "the application on the port was not verified."
+    )
+
+
+def test_json_report_carries_service_and_basis(
+    fake_network: Callable[..., Any], fake_dns: Callable[..., Any], fixed_now: Any
+) -> None:
+    net = fake_network({("127.0.0.1", 22): None})
+    argv = ["-p", "22,23", "--format", "json", "127.0.0.1"]
+    result = _csv_main(argv, net=net, fake_dns=fake_dns, fixed_now=fixed_now)
+    assert result.code == 0
+    data = json.loads(result.out)
+    assert data["schema_version"] == 1
+    assert [
+        (r["port"], r["status"], r["service"], r["service_basis"]) for r in data["results"]
+    ] == [
+        (22, "open", "ssh", "port"),
+        (23, "closed", None, None),
+    ]
+
+
+def test_no_new_command_line_options() -> None:
+    options = sorted(
+        option for action in cli.build_parser()._actions for option in action.option_strings
+    )
+    assert options == sorted(
+        [
+            "-h",
+            "--help",
+            "--version",
+            "-p",
+            "--ports",
+            "--timeout",
+            "--dns-timeout",
+            "--rate",
+            "--workers",
+            "-4",
+            "-6",
+            "--allow-public",
+            "--format",
+            "-o",
+            "--output",
+            "--force",
+            "--show-closed",
+            "-v",
+            "--verbose",
+        ]
+    )

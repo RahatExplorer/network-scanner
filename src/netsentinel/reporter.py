@@ -17,7 +17,13 @@ from typing import TextIO
 
 from netsentinel import __version__
 from netsentinel.errors import ReportError
-from netsentinel.models import ErrorInfo, ScanResult, ScanStatus, ScanSummary
+from netsentinel.models import (
+    SERVICE_BASIS_PORT,
+    ErrorInfo,
+    ScanResult,
+    ScanStatus,
+    ScanSummary,
+)
 
 SCHEMA_VERSION = 1
 FORMATS = ("text", "json", "csv")
@@ -32,6 +38,8 @@ CSV_COLUMNS = (
     "error_message",
     "errno",
     "winerror",
+    "service",
+    "service_basis",
 )
 # A text cell whose first character (after leading spaces) is one of these
 # could be read as a formula by a spreadsheet. Tab, CR and LF cannot survive
@@ -40,7 +48,12 @@ _FORMULA_TRIGGERS = frozenset("=+-@\t\r\n")
 _MIN_PORT = 1
 _MAX_PORT = 65535
 
-_HEADERS = ("TARGET", "ADDRESS", "PORT", "STATUS", "DETAIL")
+_HEADERS = ("TARGET", "ADDRESS", "PORT", "STATUS", "SERVICE", "DETAIL")
+
+SERVICE_NOTE = (
+    "Service names are inferred from the port number only; "
+    "the application on the port was not verified."
+)
 
 
 def sanitize_ascii(text: str) -> str:
@@ -84,6 +97,7 @@ def format_text(summary: ScanSummary, *, show_closed: bool = False) -> str:
             sanitize_ascii(result.address or "-"),
             "-" if result.port is None else str(result.port),
             str(result.status),
+            sanitize_ascii(result.service or ""),
             _detail(result),
         )
         for result in shown
@@ -121,6 +135,8 @@ def format_text(summary: ScanSummary, *, show_closed: bool = False) -> str:
     hidden = counts[ScanStatus.CLOSED] if not show_closed else 0
     if hidden:
         lines.append(f"Not shown: {hidden} closed (use --show-closed to list them)")
+    if any(result.service is not None for result in shown):
+        lines.append(SERVICE_NOTE)
     return "\n".join(lines) + "\n"
 
 
@@ -216,6 +232,8 @@ def _csv_row(result: object) -> tuple[str, ...]:
         "" if error is None else _csv_text(error.message, "error_message"),
         "" if error is None else _csv_int(error.errno, "errno"),
         "" if error is None else _csv_int(error.winerror, "winerror"),
+        _csv_text(result.service, "service", optional=True),
+        "" if result.service is None else SERVICE_BASIS_PORT,
     )
 
 

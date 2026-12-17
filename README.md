@@ -13,10 +13,12 @@ A Python TCP network scanner built for learning cybersecurity fundamentals.
 - Phase 3: CIDR targets, rate limiting, bounded concurrent probing
   (`--workers`) and CSV reports.
 
-NetSentinel is a TCP connect scanner only: it reports whether each port
-accepted a connection. It does not identify services, read banners or
-discover hosts. It is not published on PyPI; install it from a checkout of
-this repository.
+NetSentinel is a TCP connect scanner: it reports whether each port accepted
+a connection, and names the service conventionally used on each open port's
+number (see [Service names](#service-names)). That name is an inference from
+the port number, not a confirmation of the application. NetSentinel does not
+read banners, probe application protocols or discover hosts. It is not
+published on PyPI; install it from a checkout of this repository.
 
 ## Responsible use
 
@@ -173,6 +175,10 @@ netsentinel [-h] [--version] -p PORTS [--timeout SEC]
 - `--format` is `text` (default), `json` or `csv`. The text report hides
   closed ports unless `--show-closed` is given; JSON and CSV always list
   every result and ignore `--show-closed`.
+- JSON reports have `"schema_version": 1`. Within version 1, new keys may be
+  added (as `service` and `service_basis` were); existing keys keep their
+  names, order, types and meaning. A change that removes, renames or
+  redefines a key would increase the version.
 
 ### CSV reports
 
@@ -180,8 +186,12 @@ netsentinel [-h] [--version] -p PORTS [--timeout SEC]
 order, with these columns:
 
 ```text
-target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror
+target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror,service,service_basis
 ```
+
+The first nine columns are unchanged from earlier versions, in the same
+order; `service` and `service_basis` were added at the end (see
+[Service names](#service-names)).
 
 - The header is always written, even when there are no results. There are
   no metadata rows: start and finish times and the "interrupted" flag are
@@ -198,7 +208,7 @@ target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror
   and can differ slightly from the JSON report. Numeric cells are never
   prefixed with `'`.
 - Text cells (`target`, `address`, `status`, `error_type`,
-  `error_message`) are made ASCII first, exactly like the text report:
+  `error_message`, `service`, `service_basis`) are made ASCII first, exactly like the text report:
   control, non-ASCII and invisible characters become backslash escapes
   (`\u00a0`, `\n`), and `\` itself becomes `\\`. Then, if a cell would
   start with `=`, `+`, `-` or `@` (after any leading spaces), a `'` is added
@@ -216,6 +226,36 @@ target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror
 Port states: `open` (connection accepted), `closed` (connection refused),
 `filtered` (no answer before the timeout), `error` (other socket error, with
 its error code) and `unresolved` (the hostname could not be resolved).
+
+### Service names
+
+Each `open` result is given the name of the service conventionally used on
+its port number, from a built-in table of about 50 common TCP ports (for
+example `22` → `ssh`, `25` → `smtp`, `80` → `http`, `443` → `https`, `3306`
+→ `mysql`, `5432` → `postgresql`). The table is part of NetSentinel: it does
+not use the operating system's services file or the network, so the same
+port gives the same name on every system. Each port has one name.
+
+- The name is an **inference from the port number only**. Nothing is sent
+  to the port and no reply is read, so the application listening there is
+  not verified: any program can use any port, and a conventional port may
+  run something else entirely.
+- Only `open` results get a name. `closed`, `filtered`, `error` and
+  `unresolved` results never do. An open port that is not in the table has
+  no name.
+- Looking up names creates no connection and changes no other part of a
+  result; scan limits, the rate limit and the number of connections are
+  the same as without it.
+- Text reports show a `SERVICE` column (empty when there is no name) and,
+  when any name is shown, the line "Service names are inferred from the
+  port number only; the application on the port was not verified."
+- JSON results have `"service"` (the name or `null`) and `"service_basis"`
+  (`"port"` when there is a name, otherwise `null`). CSV has the same two
+  columns, empty when there is no name.
+
+Confirming the actual application (for example by reading the banner a
+server sends) is not implemented yet; optional, passive banner reading is
+planned for a later part of Phase 4.1.
 
 On Windows a refused connection takes about 2 seconds to be reported (the
 SYN is retried). The 3 s default leaves room for this; with `--timeout` below

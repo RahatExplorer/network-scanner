@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 import pytest
 
 from netsentinel.models import (
+    SERVICE_BASIS_PORT,
     ErrorInfo,
     HostName,
     ResolvedAddress,
@@ -111,6 +112,8 @@ def test_scan_result_to_dict() -> None:
         "status": "error",
         "elapsed_ms": 1.235,
         "error": {"type": "OSError", "message": "unreachable", "errno": 113, "winerror": None},
+        "service": None,
+        "service_basis": None,
     }
 
 
@@ -133,3 +136,33 @@ def test_summary_counts_include_every_status() -> None:
         ScanStatus.ERROR: 0,
         ScanStatus.UNRESOLVED: 1,
     }
+
+
+def test_scan_result_service_defaults_to_none_and_keeps_positional_fields() -> None:
+    result = ScanResult("t", "10.0.0.1", 22, ScanStatus.OPEN, 1.0, None)
+    assert result.service is None
+    assert (result.target, result.address, result.port, result.status) == (
+        "t",
+        "10.0.0.1",
+        22,
+        ScanStatus.OPEN,
+    )
+    assert (result.elapsed_ms, result.error) == (1.0, None)
+    assert ScanResult("t", None, None, ScanStatus.UNRESOLVED).service is None
+
+
+def test_scan_result_to_dict_with_service_names_its_basis() -> None:
+    result = ScanResult("t", "10.0.0.1", 22, ScanStatus.OPEN, 1.0, service="ssh")
+    data = result.to_dict()
+    assert list(data) == [
+        "target",
+        "address",
+        "port",
+        "status",
+        "elapsed_ms",
+        "error",
+        "service",
+        "service_basis",
+    ]
+    assert (data["service"], data["service_basis"]) == ("ssh", "port")
+    assert SERVICE_BASIS_PORT == "port"

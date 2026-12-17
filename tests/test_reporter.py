@@ -1,4 +1,5 @@
 import csv
+import dataclasses
 import io
 import itertools
 import json
@@ -18,6 +19,7 @@ from netsentinel.reporter import (
     CSV_COLUMNS,
     FORMATS,
     SCHEMA_VERSION,
+    SERVICE_NOTE,
     format_csv,
     format_json,
     format_text,
@@ -36,7 +38,7 @@ def _summary(*results: ScanResult) -> ScanSummary:
 
 
 SAMPLE = _summary(
-    ScanResult("localhost", "127.0.0.1", 22, ScanStatus.OPEN, 1.5),
+    ScanResult("localhost", "127.0.0.1", 22, ScanStatus.OPEN, 1.5, service="ssh"),
     ScanResult("localhost", "127.0.0.1", 23, ScanStatus.CLOSED, 0.4),
     ScanResult("localhost", "::1", 22, ScanStatus.FILTERED, 2000.0),
     ScanResult(
@@ -199,21 +201,24 @@ TEXT_SNAPSHOT = (
     "Started:  2026-01-01T00:00:00+00:00\n"
     "Finished: 2026-01-01T00:00:03+00:00\n"
     "\n"
-    "TARGET        ADDRESS    PORT  STATUS      DETAIL\n"
-    "localhost     127.0.0.1  22    open\n"
+    "TARGET        ADDRESS    PORT  STATUS      SERVICE  DETAIL\n"
+    "localhost     127.0.0.1  22    open        ssh\n"
     "localhost     ::1        22    filtered\n"
-    "localhost     ::1        23    error       No route to host [errno 113, winerror 10065]\n"
-    "missing.test  -          -     unresolved  could not resolve missing.test\n"
+    "localhost     ::1        23    error                "
+    "No route to host [errno 113, winerror 10065]\n"
+    "missing.test  -          -     unresolved           could not resolve missing.test\n"
     "\n"
     "Summary: 1 open, 1 closed, 1 filtered, 1 error, 1 unresolved (5 results)\n"
     "Not shown: 1 closed (use --show-closed to list them)\n"
+    "Service names are inferred from the port number only; "
+    "the application on the port was not verified.\n"
 )
 
 JSON_SNAPSHOT_RESULTS = [
-    ("localhost", "127.0.0.1", 22, "open", 1.5, None),
-    ("localhost", "127.0.0.1", 23, "closed", 0.4, None),
-    ("localhost", "::1", 22, "filtered", 2000.0, None),
-    ("localhost", "::1", 23, "error", 0.2, ("OSError", "No route to host", 113, 10065)),
+    ("localhost", "127.0.0.1", 22, "open", 1.5, None, "ssh"),
+    ("localhost", "127.0.0.1", 23, "closed", 0.4, None, None),
+    ("localhost", "::1", 22, "filtered", 2000.0, None, None),
+    ("localhost", "::1", 23, "error", 0.2, ("OSError", "No route to host", 113, 10065), None),
     (
         "missing.test",
         None,
@@ -221,6 +226,7 @@ JSON_SNAPSHOT_RESULTS = [
         "unresolved",
         None,
         ("ResolutionError", "could not resolve missing.test", None, None),
+        None,
     ),
 ]
 
@@ -230,7 +236,7 @@ def _json_snapshot() -> str:
         return json.dumps(item)
 
     parts = []
-    for target, address, port, status, elapsed, error in JSON_SNAPSHOT_RESULTS:
+    for target, address, port, status, elapsed, error, service in JSON_SNAPSHOT_RESULTS:
         if error is None:
             error_text = "null"
         else:
@@ -249,7 +255,9 @@ def _json_snapshot() -> str:
             f'      "port": {value(port)},\n'
             f'      "status": {value(status)},\n'
             f'      "elapsed_ms": {value(elapsed)},\n'
-            f'      "error": {error_text}\n'
+            f'      "error": {error_text},\n'
+            f'      "service": {value(service)},\n'
+            f'      "service_basis": {value(None if service is None else "port")}\n'
             "    }"
         )
     return (
@@ -286,7 +294,10 @@ def test_json_output_is_unchanged() -> None:
 
 # --- CSV: layout -----------------------------------------------------------------
 
-HEADER = "target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror\n"
+HEADER = (
+    "target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror,"
+    "service,service_basis\n"
+)
 TEXT_COLUMNS = ("target", "address", "error_type", "error_message")
 ELAPSED_RE = re.compile(r"\A-?[0-9]+\.[0-9]{3}\Z")
 INT_RE = re.compile(r"\A-?(0|[1-9][0-9]*)\Z")
@@ -304,11 +315,11 @@ def test_csv_is_a_supported_format() -> None:
 def test_csv_sample_exact_output() -> None:
     assert format_csv(SAMPLE) == (
         HEADER
-        + "localhost,127.0.0.1,22,open,1.500,,,,\n"
-        + "localhost,127.0.0.1,23,closed,0.400,,,,\n"
-        + "localhost,::1,22,filtered,2000.000,,,,\n"
-        + "localhost,::1,23,error,0.200,OSError,No route to host,113,10065\n"
-        + "missing.test,,,unresolved,,ResolutionError,could not resolve missing.test,,\n"
+        + "localhost,127.0.0.1,22,open,1.500,,,,,ssh,port\n"
+        + "localhost,127.0.0.1,23,closed,0.400,,,,,,\n"
+        + "localhost,::1,22,filtered,2000.000,,,,,,\n"
+        + "localhost,::1,23,error,0.200,OSError,No route to host,113,10065,,\n"
+        + "missing.test,,,unresolved,,ResolutionError,could not resolve missing.test,,,,\n"
     )
 
 
@@ -483,10 +494,10 @@ def test_csv_status_column_is_plain() -> None:
 
 def test_csv_empty_text_and_missing_values_are_empty_cells() -> None:
     result = ScanResult("", None, None, ScanStatus.UNRESOLVED)
-    assert format_csv(_summary(result)) == HEADER + ",,,unresolved,,,,,\n"
+    assert format_csv(_summary(result)) == HEADER + ",,,unresolved,,,,,,,\n"
     error = ErrorInfo("", "")
     result = ScanResult("t", None, None, ScanStatus.UNRESOLVED, None, error)
-    assert format_csv(_summary(result)) == HEADER + "t,,,unresolved,,,,,\n"
+    assert format_csv(_summary(result)) == HEADER + "t,,,unresolved,,,,,,,\n"
 
 
 # --- CSV: numeric columns ------------------------------------------------------------
@@ -650,3 +661,120 @@ def test_write_report_csv_to_stream() -> None:
     stream = io.StringIO()
     write_report(SAMPLE, stream, "csv", show_closed=True)
     assert stream.getvalue() == format_csv(SAMPLE)
+
+
+# --- port-based service names (P4.1.1) ----------------------------------------------
+
+ORIGINAL_CSV_COLUMNS = (
+    "target",
+    "address",
+    "port",
+    "status",
+    "elapsed_ms",
+    "error_type",
+    "error_message",
+    "errno",
+    "winerror",
+)
+ORIGINAL_RESULT_KEYS = ["target", "address", "port", "status", "elapsed_ms", "error"]
+ORIGINAL_TOP_LEVEL_KEYS = [
+    "schema_version",
+    "tool",
+    "version",
+    "started_at",
+    "finished_at",
+    "interrupted",
+    "counts",
+    "results",
+]
+UNNAMED = _summary(*(dataclasses.replace(result, service=None) for result in SAMPLE.results))
+
+
+def test_csv_keeps_the_original_nine_columns_and_appends_service_columns() -> None:
+    assert CSV_COLUMNS[:9] == ORIGINAL_CSV_COLUMNS
+    assert CSV_COLUMNS[9:] == ("service", "service_basis")
+
+
+def test_csv_original_cells_do_not_depend_on_the_service() -> None:
+    named, unnamed = _rows(format_csv(SAMPLE)), _rows(format_csv(UNNAMED))
+    assert [row[:9] for row in named] == [row[:9] for row in unnamed]
+    assert [row[9:] for row in named[1:]] == [["ssh", "port"]] + [["", ""]] * 4
+    assert [row[9:] for row in unnamed[1:]] == [["", ""]] * 5
+
+
+def test_json_keeps_original_keys_in_order_and_appends_service_keys() -> None:
+    data = to_json_obj(SAMPLE)
+    assert list(data) == ORIGINAL_TOP_LEVEL_KEYS
+    assert data["schema_version"] == 1
+    for result in data["results"]:  # type: ignore[attr-defined]
+        assert list(result) == [*ORIGINAL_RESULT_KEYS, "service", "service_basis"]
+    first = data["results"][0]  # type: ignore[index]
+    assert (first["service"], first["service_basis"]) == ("ssh", "port")
+    for result in data["results"][1:]:  # type: ignore[index]
+        assert (result["service"], result["service_basis"]) == (None, None)
+
+
+def test_json_original_values_do_not_depend_on_the_service() -> None:
+    def without_service(summary: ScanSummary) -> list[dict[str, object]]:
+        return [
+            {key: value for key, value in item.items() if not key.startswith("service")}
+            for item in to_json_obj(summary)["results"]  # type: ignore[attr-defined]
+        ]
+
+    assert without_service(SAMPLE) == without_service(UNNAMED)
+    assert to_json_obj(SAMPLE)["counts"] == to_json_obj(UNNAMED)["counts"]
+
+
+def test_text_note_explains_port_inference_only_when_a_name_is_shown() -> None:
+    assert SERVICE_NOTE in format_text(SAMPLE)
+    assert "inferred from the port number only" in SERVICE_NOTE
+    assert "not verified" in SERVICE_NOTE
+    assert SERVICE_NOTE not in format_text(UNNAMED)
+    # A name on a hidden closed row does not bring the note.
+    hidden = _summary(
+        ScanResult("t", "10.0.0.5", 22, ScanStatus.CLOSED, 1.0, service="ssh"),
+        ScanResult("t", "10.0.0.5", 23, ScanStatus.OPEN, 1.0),
+    )
+    assert SERVICE_NOTE not in format_text(hidden)
+    assert SERVICE_NOTE in format_text(hidden, show_closed=True)
+
+
+def test_text_service_column_is_empty_without_a_name() -> None:
+    lines = format_text(UNNAMED).splitlines()
+    assert lines[4] == "TARGET        ADDRESS    PORT  STATUS      SERVICE  DETAIL"
+    assert lines[5] == "localhost     127.0.0.1  22    open"
+
+
+def test_text_service_names_from_library_callers_are_sanitized() -> None:
+    hostile = "ssh\x1b[2J\r\nFAKE  row \u202e\\"
+    text = format_text(_summary(ScanResult("t", "::1", 22, ScanStatus.OPEN, 1.0, service=hostile)))
+    assert text.isascii()
+    assert "\x1b" not in text
+    assert "ssh\\x1b[2J\\r\\nFAKE  row \\u202e\\\\" in text
+    assert len(text.splitlines()) == len(format_text(SAMPLE).splitlines()) - 4
+
+
+@pytest.mark.parametrize(
+    ("service", "cell"),
+    [
+        ("ssh", "ssh"),
+        ("=cmd|' /C calc'!A0", "'=cmd|' /C calc'!A0"),
+        ("  +1", "'  +1"),
+        ("caf\u00e9\n", "caf\\xe9\\n"),
+    ],
+)
+def test_csv_service_cell_is_sanitized_and_guarded(service: str, cell: str) -> None:
+    rows = _rows(format_csv(_summary(ScanResult("t", "::1", 22, ScanStatus.OPEN, service=service))))
+    assert rows[1][9:] == [cell, "port"]
+
+
+@pytest.mark.parametrize("service", [b"ssh", 22, ["ssh"]])
+def test_csv_service_must_be_text(service: Any) -> None:
+    result = ScanResult("t", "::1", 22, ScanStatus.OPEN, service=service)
+    with pytest.raises(ReportError, match="cannot write CSV report: service is not text"):
+        format_csv(_summary(result))
+
+
+def test_reports_with_service_names_are_ascii() -> None:
+    for fmt in FORMATS:
+        assert render(SAMPLE, fmt, show_closed=True).isascii()

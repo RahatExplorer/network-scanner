@@ -297,8 +297,9 @@ def test_csv_on_stdout_uses_the_platform_line_ending_once() -> None:
     assert b"\r\r\n" not in data
     lines = data.split(os.linesep.encode("ascii"))
     assert lines[-1] == b""
-    assert (
-        lines[0] == b"target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror"
+    assert lines[0] == (
+        b"target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror,"
+        b"service,service_basis"
     )
     assert lines[1].startswith(f"127.0.0.1,127.0.0.1,{closed},closed,".encode("ascii"))
     assert len(lines) == 3
