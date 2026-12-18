@@ -34,6 +34,7 @@ import pytest
 from netsentinel import cli
 from netsentinel.config import BANNER_MAX_BYTES, BANNER_READ_SECONDS, DEFAULT_TIMEOUT, ScanConfig
 from netsentinel.models import BannerInfo, BannerStatus, ResolvedAddress, ScanStatus
+from netsentinel.profiles import describe_profiles, profile_ports
 from netsentinel.resolver import resolve_literal
 from netsentinel.scanner import probe_port
 from netsentinel.service import ScanRequest, run_scan
@@ -301,7 +302,7 @@ def test_csv_on_stdout_uses_the_platform_line_ending_once() -> None:
     assert lines[0] == (
         b"target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror,"
         b"service,service_basis,banner_status,banner,banner_bytes,banner_truncated,"
-        b"banner_error_type,banner_error_message"
+        b"banner_error_type,banner_error_message,scan_profile"
     )
     assert lines[1].startswith(f"127.0.0.1,127.0.0.1,{closed},closed,".encode("ascii"))
     assert len(lines) == 3
@@ -458,3 +459,44 @@ def test_cli_banner_end_to_end_over_loopback() -> None:
         "220 loopback ready\\r\\n",
     )
     assert set(server.received) == {b""}
+
+
+# --- scan profiles (P4.2) ------------------------------------------------------------
+
+
+@pytest.mark.subprocess
+def test_list_profiles_in_a_real_child_process_needs_no_target() -> None:
+    src = Path(__file__).resolve().parents[1] / "src"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(src) + (os.pathsep + env["PYTHONPATH"] if "PYTHONPATH" in env else "")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    result = subprocess.run(
+        [sys.executable, "-m", "netsentinel", "--list-profiles"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=60,
+        env=env,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == b""
+    expected = describe_profiles().replace("\n", os.linesep).encode("ascii")
+    assert result.stdout == expected
+
+
+def test_profile_scan_of_loopback_probes_exactly_the_profile_ports() -> None:
+    """A real ``--profile quick`` scan of 127.0.0.1 only.
+
+    Which of these ports are open depends on the machine, so only the shape
+    of the report is checked: every port of the profile, on 127.0.0.1, once.
+    """
+    out, err = io.StringIO(), io.StringIO()
+    argv = ["--profile", "quick", "--rate", "100", "--workers", "20", "--timeout", "0.5"]
+    code = cli.main([*argv, "--format", "json", "127.0.0.1"], stdout=out, stderr=err)
+    assert code == 0, err.getvalue()
+    assert err.getvalue() == ""
+    data = json.loads(out.getvalue())
+    assert data["scan_profile"] == "quick"
+    assert [r["port"] for r in data["results"]] == list(profile_ports("quick"))
+    assert {r["address"] for r in data["results"]} == {"127.0.0.1"}
+    assert {r["status"] for r in data["results"]} <= {"open", "closed", "filtered"}

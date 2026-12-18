@@ -19,7 +19,9 @@ number (see [Service names](#service-names)). That name is an inference from
 the port number, not a confirmation of the application. With `--banner` it
 also collects the banner each open port sends on its own after a new
 connection (see [Banner collection](#banner-collection)); it never sends
-anything to the port. NetSentinel does not identify products or versions,
+anything to the port. Instead of a port list, `--profile` scans one of four
+fixed, built-in port lists (see [Scan profiles](#scan-profiles)).
+NetSentinel does not identify products or versions,
 probe application protocols or discover hosts. It is not published on PyPI;
 install it from a checkout of this repository.
 
@@ -65,6 +67,8 @@ the `netsentinel` command:
 netsentinel -p '22,80,443' 127.0.0.1
 netsentinel -4 -p 1-1024 --format json -o report.json localhost
 netsentinel -p 1-1024 --format csv -o scan.csv 10.0.0.0/30
+netsentinel --profile quick 127.0.0.1
+netsentinel --list-profiles
 netsentinel --help
 ```
 
@@ -97,13 +101,17 @@ PYTHONPATH=src python3 -m netsentinel --help
 ```
 
 ```text
-netsentinel [-h] [--version] -p PORTS [--timeout SEC]
+netsentinel [-h] [--version] [--list-profiles]
+            (-p PORTS | --profile PROFILE) [--timeout SEC]
             [--dns-timeout SEC] [--rate N] [--workers N] [-4 | -6]
             [--allow-public] [--banner] [--format {text,json,csv}]
             [-o FILE] [--force] [--show-closed] [-v] TARGET [TARGET ...]
 ```
 
-- `-p/--ports` is required: `80`, `22,80,443` or `1-1024`. At most 1,024
+- Every scan needs exactly one of `-p/--ports` or `--profile`; there is no
+  default port list. Giving neither, or both, is a usage error (exit code
+  `2`), and nothing is scanned.
+- `-p/--ports` takes `80`, `22,80,443` or `1-1024`. At most 1,024
   ports per run, and at most 1,024 probes (addresses x ports) in total, so a
   dual-stack `localhost` with `-p 1-1024` needs `-4` or `-6`. Only digits,
   commas, hyphens and spaces are accepted: leading zeros (`080`), tabs and
@@ -175,13 +183,17 @@ netsentinel [-h] [--version] -p PORTS [--timeout SEC]
   Ctrl+C does not cut this short. The report then lists every completed
   probe in order and may have gaps where a probe did not finish; an
   unresolved-name row is kept only if every probe before it completed.
+- `--profile NAME` scans the ports of a built-in profile (`quick`, `web`,
+  `common` or `infrastructure`) and `--list-profiles` lists them; see
+  [Scan profiles](#scan-profiles).
 - `--banner` collects the banner of each open port after the scan; see
   [Banner collection](#banner-collection). It is off by default.
 - `--format` is `text` (default), `json` or `csv`. The text report hides
   closed ports unless `--show-closed` is given; JSON and CSV always list
   every result and ignore `--show-closed`.
 - JSON reports have `"schema_version": 1`. Within version 1, new keys may be
-  added (as `service`, `service_basis` and the `banner_*` keys were);
+  added (as `service`, `service_basis`, the `banner_*` keys and the
+  top-level `scan_profile` were);
   existing keys keep their names, order, types and meaning. A change that removes, renames or
   redefines a key would increase the version.
 
@@ -191,18 +203,20 @@ netsentinel [-h] [--version] -p PORTS [--timeout SEC]
 order, with these columns:
 
 ```text
-target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror,service,service_basis,banner_status,banner,banner_bytes,banner_truncated,banner_error_type,banner_error_message
+target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror,service,service_basis,banner_status,banner,banner_bytes,banner_truncated,banner_error_type,banner_error_message,scan_profile
 ```
 
 The first nine columns are unchanged from earlier versions, in the same
 order. `service` and `service_basis` were added after them (see
 [Service names](#service-names)), then the six `banner_*` columns (see
-[Banner collection](#banner-collection)). New columns are only ever added
-at the end.
+[Banner collection](#banner-collection)), then `scan_profile` (see
+[Scan profiles](#scan-profiles)). New columns are only ever added at the
+end.
 
 - The header is always written, even when there are no results. There are
   no metadata rows: start and finish times and the "interrupted" flag are
-  only in the text and JSON reports. An interrupted scan's CSV holds the
+  only in the text and JSON reports. The scan profile, the one run-wide
+  value in CSV, is repeated in the `scan_profile` cell of every row. An interrupted scan's CSV holds the
   completed rows; the exit code `130` and the stderr message say that it
   was interrupted.
 - A missing value (no address, port, elapsed time or error) is an empty
@@ -235,6 +249,67 @@ at the end.
 Port states: `open` (connection accepted), `closed` (connection refused),
 `filtered` (no answer before the timeout), `error` (other socket error, with
 its error code) and `unresolved` (the hostname could not be resolved).
+
+### Scan profiles
+
+A scan profile is a fixed, built-in list of TCP ports that you can scan
+instead of writing a port list with `-p`:
+
+| Profile | Ports | Intended for |
+|---|---|---|
+| `quick` | 20 | frequently used ports for remote access, mail, name service, file sharing, databases and web servers |
+| `web` | 20 | ports often used by web servers, application servers, proxies and web administration interfaces |
+| `common` | 50 | ports often used by widely deployed TCP services |
+| `infrastructure` | 27 | ports often used by directory, authentication, file-sharing, database, cache and remote-management services |
+
+```powershell
+netsentinel --list-profiles
+netsentinel --profile quick 127.0.0.1
+netsentinel --profile web --banner 127.0.0.1
+netsentinel --profile infrastructure --workers 4 --rate 5 10.0.0.0/28
+```
+
+- `--list-profiles` prints every profile with its complete port list and
+  exits with `0`. It needs no target, and nothing is resolved, scanned,
+  created or written. Like `--version`, it acts as soon as it is read:
+  anything after it on the command line is not looked at.
+- `--profile` and `-p` cannot be combined, and `--profile` may be given only
+  once; either mistake is a usage error (exit code `2`) rather than one
+  choice silently winning. Profile names are lower case and must be spelled
+  exactly; anything else is refused with the list of valid names.
+- Without `--profile`, nothing changes: `-p` is still needed, and reports
+  are exactly as before except for the `scan_profile` field (`null` in JSON,
+  an empty CSV cell). Ports given with `-p` are always reported as explicit
+  ports, even if they happen to match a profile.
+- A profile only chooses the ports. Its ports go through the same checks as
+  ports given with `-p`, and every other rule still applies: the safety
+  policy and `--allow-public`, target and CIDR checks, the limits of 1,024
+  ports and 1,024 probes per run, `--rate`, `--workers`, `--timeout` and
+  `-4`/`-6`. A profile across a CIDR range multiplies quickly: `common` (50
+  ports) reaches the 1,024-probe limit at 21 addresses, so a `/27` is refused
+  before anything is scanned.
+- With `--banner`, banners are collected from the open ports a profile scan
+  found, under the same rules as with `-p` (see
+  [Banner collection](#banner-collection)): one new connection per open
+  port, sharing the 1,024-connection limit with the scan. With the larger
+  profiles across a range, that limit can leave no room for banners. Banner
+  collection is an active interaction that the services may log.
+- Reports name the profile in every format: a `Profile:` line after the
+  start and finish times in the text report (for example
+  `Profile:  quick (20 built-in ports)`), a top-level `"scan_profile"` key
+  (the name, or `null` without a profile) as the last key in JSON, and the
+  last CSV column, `scan_profile` (the name, or empty). The JSON
+  `schema_version` stays `1`.
+
+Limitations: the lists are fixed and cannot be changed, extended or loaded
+from a file. They cover a small number of commonly used ports and are not a
+complete inventory of any kind of service: a service on another port is not
+scanned. A port in a profile says nothing about what is running there. It
+may be closed, filtered or used by a different service, and an open port is
+reported with its conventional service name only, never as verified (see
+[Service names](#service-names)). Choose profiles and targets you are
+authorized to scan; a profile does not make any scan safer or more
+permitted.
 
 ### Service names
 
@@ -338,8 +413,8 @@ content is never written to the log, even with `-v`.
   unchanged.
 - **JSON:** each result has `banner_status`, `banner` (the escaped text, or
   `null`), `banner_bytes` (the number of bytes read), `banner_truncated`
-  and `banner_error` (with `errno` and `winerror`). There is no new
-  top-level key.
+  and `banner_error` (with `errno` and `winerror`). Banner collection adds
+  no top-level key.
 - **CSV:** the six `banner_*` columns; the banner cell also gets the
   formula guard. A banner error's `errno` and `winerror` are only in JSON.
 

@@ -32,6 +32,7 @@ EXPECTED_MODULES = {
     "netsentinel.errors",
     "netsentinel.known_ports",
     "netsentinel.models",
+    "netsentinel.profiles",
     "netsentinel.reporter",
     "netsentinel.resolver",
     "netsentinel.safety",
@@ -262,7 +263,9 @@ TOP_LEVEL_CALLS_ALLOWED = {
     "logging.getLogger",
     "MappingProxyType",
     "re.compile",
+    "ScanProfile",  # profiles.py: a frozen dataclass checking built-in data
     "threading.BoundedSemaphore",
+    "tuple",
 }
 
 
@@ -295,6 +298,7 @@ ALLOWED_IMPORTS = {
     "config": {"errors"},
     "models": set(),
     "known_ports": set(),
+    "profiles": {"errors", "config"},
     "validator": {"errors", "config", "models"},
     "resolver": {"errors", "config", "models"},
     "safety": {"errors", "config", "models"},
@@ -302,7 +306,7 @@ ALLOWED_IMPORTS = {
     "_banner": {"config", "models", "scanner", "_ratelimit"},
     "_dispatch": {"models", "scanner", "_ratelimit"},
     "scanner": {"errors", "config", "models", "_ratelimit"},
-    "reporter": {"__init__", "errors", "models"},
+    "reporter": {"__init__", "errors", "models", "profiles"},
     "service": {
         "errors",
         "config",
@@ -315,8 +319,18 @@ ALLOWED_IMPORTS = {
         "_dispatch",
         "known_ports",
         "_banner",
+        "profiles",
     },
-    "cli": {"__init__", "errors", "config", "models", "validator", "reporter", "service"},
+    "cli": {
+        "__init__",
+        "errors",
+        "config",
+        "models",
+        "profiles",
+        "validator",
+        "reporter",
+        "service",
+    },
     "__main__": {"cli"},
 }
 

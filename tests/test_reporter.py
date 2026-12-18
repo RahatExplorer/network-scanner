@@ -292,7 +292,9 @@ def _json_snapshot() -> str:
         '    "error": 1,\n'
         '    "unresolved": 1\n'
         "  },\n"
-        '  "results": [\n' + ",\n".join(parts) + "\n  ]\n}\n"
+        '  "results": [\n' + ",\n".join(parts) + "\n  ],\n"
+        '  "scan_profile": null\n'
+        "}\n"
     )
 
 
@@ -314,7 +316,8 @@ def test_json_output_is_unchanged() -> None:
 HEADER = (
     "target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror,"
     "service,service_basis,"
-    "banner_status,banner,banner_bytes,banner_truncated,banner_error_type,banner_error_message\n"
+    "banner_status,banner,banner_bytes,banner_truncated,banner_error_type,banner_error_message,"
+    "scan_profile\n"
 )
 TEXT_COLUMNS = ("target", "address", "error_type", "error_message")
 ELAPSED_RE = re.compile(r"\A-?[0-9]+\.[0-9]{3}\Z")
@@ -333,12 +336,12 @@ def test_csv_is_a_supported_format() -> None:
 def test_csv_sample_exact_output() -> None:
     assert format_csv(SAMPLE) == (
         HEADER
-        + "localhost,127.0.0.1,22,open,1.500,,,,,ssh,port,not_requested,,,,,\n"
-        + "localhost,127.0.0.1,23,closed,0.400,,,,,,,,,,,,\n"
-        + "localhost,::1,22,filtered,2000.000,,,,,,,,,,,,\n"
-        + "localhost,::1,23,error,0.200,OSError,No route to host,113,10065,,,,,,,,\n"
+        + "localhost,127.0.0.1,22,open,1.500,,,,,ssh,port,not_requested,,,,,,\n"
+        + "localhost,127.0.0.1,23,closed,0.400,,,,,,,,,,,,,\n"
+        + "localhost,::1,22,filtered,2000.000,,,,,,,,,,,,,\n"
+        + "localhost,::1,23,error,0.200,OSError,No route to host,113,10065,,,,,,,,,\n"
         + "missing.test,,,unresolved,,ResolutionError,could not resolve missing.test,,,,"
-        + ",,,,,,\n"
+        + ",,,,,,,\n"
     )
 
 
@@ -513,10 +516,10 @@ def test_csv_status_column_is_plain() -> None:
 
 def test_csv_empty_text_and_missing_values_are_empty_cells() -> None:
     result = ScanResult("", None, None, ScanStatus.UNRESOLVED)
-    assert format_csv(_summary(result)) == HEADER + ",,,unresolved,,,,,,,,,,,,,\n"
+    assert format_csv(_summary(result)) == HEADER + ",,,unresolved,,,,,,,,,,,,,,\n"
     error = ErrorInfo("", "")
     result = ScanResult("t", None, None, ScanStatus.UNRESOLVED, None, error)
-    assert format_csv(_summary(result)) == HEADER + "t,,,unresolved,,,,,,,,,,,,,\n"
+    assert format_csv(_summary(result)) == HEADER + "t,,,unresolved,,,,,,,,,,,,,,\n"
 
 
 # --- CSV: numeric columns ------------------------------------------------------------
@@ -706,6 +709,8 @@ ORIGINAL_TOP_LEVEL_KEYS = [
     "counts",
     "results",
 ]
+# P4.2 appends exactly one top-level key, after every earlier one.
+TOP_LEVEL_KEYS = [*ORIGINAL_TOP_LEVEL_KEYS, "scan_profile"]
 UNNAMED = _summary(*(dataclasses.replace(result, service=None) for result in SAMPLE.results))
 BANNER_KEYS = ["banner_status", "banner", "banner_bytes", "banner_truncated", "banner_error"]
 
@@ -724,7 +729,7 @@ def test_csv_original_cells_do_not_depend_on_the_service() -> None:
 
 def test_json_keeps_original_keys_in_order_and_appends_service_keys() -> None:
     data = to_json_obj(SAMPLE)
-    assert list(data) == ORIGINAL_TOP_LEVEL_KEYS
+    assert list(data) == TOP_LEVEL_KEYS
     assert data["schema_version"] == 1
     for result in data["results"]:  # type: ignore[attr-defined]
         assert list(result) == [*ORIGINAL_RESULT_KEYS, "service", "service_basis", *BANNER_KEYS]
@@ -832,12 +837,13 @@ BANNERS = _summary(
 def test_csv_keeps_service_columns_and_appends_banner_columns() -> None:
     assert CSV_COLUMNS[:9] == ORIGINAL_CSV_COLUMNS
     assert CSV_COLUMNS[9:11] == ("service", "service_basis")
-    assert CSV_COLUMNS[11:] == BANNER_CSV_COLUMNS
+    assert CSV_COLUMNS[11:17] == BANNER_CSV_COLUMNS
+    assert CSV_COLUMNS[17:] == ("scan_profile",)
 
 
 def test_csv_banner_cells_for_each_status() -> None:
     rows = _rows(format_csv(BANNERS))
-    assert [row[11:] for row in rows[1:]] == [
+    assert [row[11:17] for row in rows[1:]] == [
         ["received", "220 ready\\r\\n", "11", "false", "", ""],
         ["received", "x" * 1024, "1024", "true", "", ""],
         ["no_data", "", "0", "false", "", ""],
@@ -914,7 +920,7 @@ def test_csv_refuses_malformed_banner_information(banner: Any, message: str) -> 
 
 def test_json_banner_keys_follow_the_existing_keys() -> None:
     data = to_json_obj(BANNERS)
-    assert list(data) == ORIGINAL_TOP_LEVEL_KEYS
+    assert list(data) == TOP_LEVEL_KEYS
     results = data["results"]
     assert isinstance(results, list)
     for result in results:
@@ -964,7 +970,7 @@ def test_json_original_values_do_not_depend_on_banners() -> None:
 def test_json_banner_interruption_adds_no_top_level_key() -> None:
     summary = ScanSummary(START, END, BANNERS.results, interrupted=True, banner_interrupted=True)
     data = to_json_obj(summary)
-    assert list(data) == ORIGINAL_TOP_LEVEL_KEYS
+    assert list(data) == TOP_LEVEL_KEYS
     assert data["interrupted"] is True
 
 

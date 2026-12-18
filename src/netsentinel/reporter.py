@@ -13,6 +13,11 @@ through the same escaping (``models.escape_bytes``): printable ASCII stays,
 ``\\`` is doubled and every other byte becomes an escape such as ``\\x1b``,
 ``\\r`` or ``\\n``, so no control character from a banner reaches a terminal,
 a JSON consumer or a spreadsheet. CSV cells also get the formula guard.
+
+The scan profile is the same in every format: the text report has a
+``Profile:`` line, JSON a top-level ``scan_profile`` and CSV a ``scan_profile``
+column. Without a profile the text report has no such line, JSON has
+``null`` and the CSV cell is empty. Only built-in profile names are accepted.
 """
 
 import csv
@@ -33,6 +38,7 @@ from netsentinel.models import (
     ScanSummary,
     escape_bytes,
 )
+from netsentinel.profiles import PROFILES
 
 SCHEMA_VERSION = 1
 FORMATS = ("text", "json", "csv")
@@ -55,6 +61,7 @@ CSV_COLUMNS = (
     "banner_truncated",
     "banner_error_type",
     "banner_error_message",
+    "scan_profile",
 )
 # A text cell whose first character (after leading spaces) is one of these
 # could be read as a formula by a spreadsheet. Tab, CR and LF cannot survive
@@ -111,8 +118,17 @@ def _detail(result: ScanResult) -> str:
     return sanitize_ascii(f"{result.error.message}{suffix}")
 
 
+def _profile(summary: ScanSummary) -> str | None:
+    """The summary's profile name, checked: ``None`` or a built-in name."""
+    name = summary.profile
+    if name is not None and (type(name) is not str or name not in PROFILES):
+        raise ReportError("cannot write report: unknown scan profile")
+    return name
+
+
 def format_text(summary: ScanSummary, *, show_closed: bool = False) -> str:
     """Render a human-readable table. Closed ports are hidden unless requested."""
+    profile = _profile(summary)
     shown = [
         result
         for result in summary.results
@@ -134,6 +150,8 @@ def format_text(summary: ScanSummary, *, show_closed: bool = False) -> str:
         f"Started:  {summary.started_at.isoformat()}",
         f"Finished: {summary.finished_at.isoformat()}",
     ]
+    if profile is not None:
+        lines.append(f"Profile:  {profile} ({len(PROFILES[profile].ports)} built-in ports)")
     if summary.interrupted:
         lines.append(BANNER_INTERRUPTED_LINE if summary.banner_interrupted else INTERRUPTED_LINE)
     lines.append("")
@@ -202,6 +220,7 @@ def _banner_lines(shown: list[ScanResult]) -> list[str]:
 
 def to_json_obj(summary: ScanSummary) -> dict[str, object]:
     """Return the JSON-ready report structure."""
+    profile = _profile(summary)
     return {
         "schema_version": SCHEMA_VERSION,
         "tool": "netsentinel",
@@ -211,6 +230,7 @@ def to_json_obj(summary: ScanSummary) -> dict[str, object]:
         "interrupted": summary.interrupted,
         "counts": {str(status): count for status, count in summary.counts().items()},
         "results": [result.to_dict() for result in summary.results],
+        "scan_profile": profile,
     }
 
 
@@ -301,7 +321,7 @@ def _csv_banner(result: ScanResult) -> tuple[str, ...]:
     )
 
 
-def _csv_row(result: object) -> tuple[str, ...]:
+def _csv_row(result: object, profile: str) -> tuple[str, ...]:
     if type(result) is not ScanResult:
         raise _csv_error("result", "is not a scan result")
     if type(result.status) is not ScanStatus:
@@ -322,6 +342,7 @@ def _csv_row(result: object) -> tuple[str, ...]:
         _csv_text(result.service, "service", optional=True),
         "" if result.service is None else SERVICE_BASIS_PORT,
         *_csv_banner(result),
+        profile,
     )
 
 
@@ -336,7 +357,8 @@ def format_csv(summary: ScanSummary) -> str:
     """
     if type(summary.results) is not tuple:
         raise _csv_error("results", "are not a tuple")
-    rows = [CSV_COLUMNS, *(_csv_row(result) for result in summary.results)]
+    profile = _profile(summary) or ""
+    rows = [CSV_COLUMNS, *(_csv_row(result, profile) for result in summary.results)]
     buffer = io.StringIO()
     csv.writer(buffer, lineterminator="\n").writerows(rows)
     return buffer.getvalue()
