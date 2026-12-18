@@ -746,7 +746,9 @@ def test_cli_json_report_has_no_new_fields(
         "interrupted",
         "counts",
         "results",
+        "scan_profile",  # P4.2: null here, because -p was used
     }
+    assert data["scan_profile"] is None
     assert data["schema_version"] == 1
     assert [r["address"] for r in data["results"]] == ["10.0.0.1", "10.0.0.2"]
     assert "skipped network address 10.0.0.0" in err

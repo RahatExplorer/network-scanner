@@ -251,6 +251,9 @@ class ScanSummary:
     ``banner_interrupted`` means the run was interrupted during banner
     collection, after every port had been scanned: the port results are
     complete. It is only ever set together with ``interrupted``.
+
+    ``profile`` is the name of the built-in scan profile whose ports were
+    scanned, or ``None`` when the ports were given explicitly.
     """
 
     started_at: datetime
@@ -259,6 +262,7 @@ class ScanSummary:
     interrupted: bool = False
     skipped: tuple[SkippedAddress, ...] = ()
     banner_interrupted: bool = False
+    profile: str | None = None
 
     def counts(self) -> dict[ScanStatus, int]:
         totals = dict.fromkeys(ScanStatus, 0)

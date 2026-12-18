@@ -30,6 +30,10 @@ class ConfigError(ValidationError):
     """A configuration value (for example a timeout) is invalid."""
 
 
+class ProfileError(ValidationError):
+    """A scan profile name is unknown, or does not match the ports given."""
+
+
 class ResolutionError(NetSentinelError):
     """A hostname could not be resolved to any usable address."""
 

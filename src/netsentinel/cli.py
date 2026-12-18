@@ -16,7 +16,7 @@ import tempfile
 import traceback
 from collections.abc import Sequence
 from pathlib import Path, PureWindowsPath
-from typing import Final, TextIO
+from typing import Any, Final, TextIO
 
 from netsentinel import __version__
 from netsentinel.config import (
@@ -41,6 +41,7 @@ from netsentinel.errors import (
     ValidationError,
 )
 from netsentinel.models import ScanSummary
+from netsentinel.profiles import PROFILE_NAMES, describe_profiles, profile_ports
 from netsentinel.reporter import FORMATS, render, sanitize_ascii
 from netsentinel.service import ScanDeps, ScanInterrupted, ScanRequest, run_scan
 from netsentinel.validator import (
@@ -108,6 +109,46 @@ _WINDOWS_DEVICE_NAMES: Final = frozenset(
 )
 
 
+class _ListProfiles(argparse.Action):
+    """``--list-profiles``: print the built-in profiles and exit, like ``--version``.
+
+    Runs while the arguments are parsed, so no target is needed and nothing
+    after it is looked at: no scan, DNS lookup or socket can follow.
+    """
+
+    def __init__(self, option_strings: Sequence[str], dest: str, **kwargs: Any) -> None:
+        super().__init__(option_strings, dest, nargs=0, default=argparse.SUPPRESS, **kwargs)
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        sys.stdout.write(describe_profiles())
+        parser.exit()
+
+
+class _StoreProfileOnce(argparse.Action):
+    """``--profile``: store the name, refusing a second ``--profile``.
+
+    A repeated ``--profile`` is a usage error rather than "the last one
+    wins", so the profile that is scanned is never a silent choice.
+    """
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error("argument --profile: may only be given once")
+        setattr(namespace, self.dest, values)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the argument parser. Has no side effects."""
     parser = argparse.ArgumentParser(
@@ -115,11 +156,27 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument(
+        "--list-profiles",
+        action=_ListProfiles,
+        help="list the built-in scan profiles and their ports, then exit",
+    )
+    # Exactly one of -p and --profile: neither or both is a usage error.
+    port_source = parser.add_mutually_exclusive_group(required=True)
+    port_source.add_argument(
         "-p",
         "--ports",
-        required=True,
         metavar="PORTS",
         help="ports to scan, e.g. 80 or 22,80,443 or 1-1024 (at most 1024 ports)",
+    )
+    port_source.add_argument(
+        "--profile",
+        action=_StoreProfileOnce,
+        choices=PROFILE_NAMES,
+        metavar="PROFILE",
+        help=(
+            f"scan the ports of a built-in profile: {', '.join(PROFILE_NAMES)} "
+            "(see --list-profiles); cannot be combined with -p"
+        ),
     )
     parser.add_argument(
         "--timeout",
@@ -491,7 +548,8 @@ def main(  # noqa: PLR0911, PLR0912
         if args.output is not None:
             # Fail before scanning; nothing is created until the report is written.
             resolve_report_path(args.output, reports_dir=Path(REPORTS_DIR), force=args.force)
-        ports = parse_ports(args.ports)
+        # A profile becomes an ordinary port list before anything else happens.
+        ports = parse_ports(args.ports) if args.profile is None else profile_ports(args.profile)
         config = ScanConfig(
             timeout=parse_timeout(args.timeout),
             dns_timeout=parse_dns_timeout(args.dns_timeout),
@@ -503,7 +561,8 @@ def main(  # noqa: PLR0911, PLR0912
         )
         try:
             summary = run_scan(
-                ScanRequest(tuple(args.targets), ports, config), _with_notices(deps, err)
+                ScanRequest(tuple(args.targets), ports, config, profile=args.profile),
+                _with_notices(deps, err),
             )
         except ScanInterrupted as interrupted:
             err.write(f"{PROG}: {_interrupted_message(interrupted.summary)}\n")

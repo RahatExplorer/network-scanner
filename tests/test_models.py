@@ -312,4 +312,11 @@ def test_summary_banner_interrupted_defaults_to_false() -> None:
     moment = datetime(2026, 1, 1, tzinfo=UTC)
     summary = ScanSummary(moment, moment, ())
     assert summary.banner_interrupted is False
-    assert [field.name for field in dataclasses.fields(ScanSummary)][-1] == "banner_interrupted"
+    names = [field.name for field in dataclasses.fields(ScanSummary)]
+    assert names[-2:] == ["banner_interrupted", "profile"]
+
+
+def test_summary_profile_defaults_to_none() -> None:
+    moment = datetime(2026, 1, 1, tzinfo=UTC)
+    assert ScanSummary(moment, moment, ()).profile is None
+    assert ScanSummary(moment, moment, (), profile="web").profile == "web"

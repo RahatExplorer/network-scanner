@@ -44,6 +44,11 @@ the scan itself is interrupted, no banner is read and every OPEN result is
 marked INTERRUPTED. If banner collection is interrupted, every port result
 and every banner read so far is kept, and the rest are marked INTERRUPTED.
 Without ``config.banner`` none of this runs.
+
+A scan profile (``ScanRequest.profile``) only names where the ports came
+from. The request carries the profile's ports like any other ports, so they
+pass the same checks and limits; the request is refused unless its ports are
+exactly the profile's ports, so a report never names a profile it did not use.
 """
 
 import dataclasses
@@ -67,6 +72,7 @@ from netsentinel.config import (
 from netsentinel.errors import (
     NoResolvableTargets,
     PortSpecError,
+    ProfileError,
     ResolutionError,
     TargetSpecError,
     ValidationError,
@@ -86,6 +92,7 @@ from netsentinel.models import (
     Target,
     TargetSpec,
 )
+from netsentinel.profiles import profile_ports
 from netsentinel.resolver import GetAddrInfo, resolve, resolve_literal
 from netsentinel.safety import SafetyPolicy, check_target
 from netsentinel.scanner import Clock, SocketFactory, iter_scan
@@ -105,11 +112,17 @@ _FAMILY_NAMES: dict[int, str] = {socket.AF_INET: "IPv4", socket.AF_INET6: "IPv6"
 
 @dataclass(frozen=True, slots=True)
 class ScanRequest:
-    """What to scan. Targets are raw user text; ports are already parsed."""
+    """What to scan. Targets are raw user text; ports are already parsed.
+
+    ``profile`` is the name of the built-in profile the ports came from, or
+    ``None`` when they were given explicitly (``-p``). With a profile, the
+    ports must be exactly that profile's ports.
+    """
 
     targets: tuple[str, ...]
     ports: tuple[int, ...]
     config: ScanConfig = field(default_factory=ScanConfig)
+    profile: str | None = None
 
     def __post_init__(self) -> None:
         if not self.ports:
@@ -121,6 +134,8 @@ class ScanRequest:
                 raise PortSpecError("ports must be integers")
             parse_port(port)
         object.__setattr__(self, "ports", tuple(sorted(set(self.ports))))
+        if self.profile is not None and self.ports != profile_ports(self.profile):
+            raise ProfileError(f"the ports are not the ports of scan profile {self.profile}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +230,7 @@ class _ScanPlan:
     rate: float = DEFAULT_RATE
     workers: int = DEFAULT_WORKERS
     banner: bool = False
+    profile: str | None = None
 
 
 _NETWORK_TYPES = (ipaddress.IPv4Network, ipaddress.IPv6Network)
@@ -441,6 +457,7 @@ def _plan_scan(request: ScanRequest, deps: ScanDeps) -> _ScanPlan:
         rate=config.rate,
         workers=config.workers,
         banner=config.banner,
+        profile=request.profile,
     )
 
 
@@ -495,6 +512,7 @@ def _execute_plan(plan: _ScanPlan, deps: ScanDeps, now: Callable[[], datetime]) 
             results=_banners_interrupted(plan, _name_services(results)),
             interrupted=True,
             skipped=plan.skipped,
+            profile=plan.profile,
         )
         raise ScanInterrupted(partial) from exc
 
@@ -531,6 +549,7 @@ def _execute_concurrently(
             results=_banners_interrupted(plan, results),
             interrupted=True,
             skipped=plan.skipped,
+            profile=plan.profile,
         )
         raise ScanInterrupted(summary) from outcome.interrupt
     return _finish(plan, deps, now, gate, results)
@@ -556,6 +575,7 @@ def _finish(
         finished_at=now(),
         results=results,
         skipped=plan.skipped,
+        profile=plan.profile,
     )
 
 
@@ -690,6 +710,7 @@ def _collect_banners(
             interrupted=True,
             skipped=plan.skipped,
             banner_interrupted=True,
+            profile=plan.profile,
         )
         raise ScanInterrupted(summary) from exc
     _log.debug(
