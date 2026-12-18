@@ -500,3 +500,47 @@ def test_profile_scan_of_loopback_probes_exactly_the_profile_ports() -> None:
     assert [r["port"] for r in data["results"]] == list(profile_ports("quick"))
     assert {r["address"] for r in data["results"]} == {"127.0.0.1"}
     assert {r["status"] for r in data["results"]} <= {"open", "closed", "filtered"}
+
+
+# --- host discovery (P4.3) -------------------------------------------------------------
+
+
+def _discover(family: int, ports: str) -> dict[str, object]:
+    out, err = io.StringIO(), io.StringIO()
+    # 5 s, as above: Windows takes about 2 s to refuse a closed loopback port.
+    argv = ["-p", ports, "--discover", "--timeout", "5", "--format", "json", LOOPBACKS[family]]
+    code = cli.main(argv, stdout=out, stderr=err)
+    assert code == 0, err.getvalue()
+    assert err.getvalue() == ""
+    data: dict[str, object] = json.loads(out.getvalue())
+    return data
+
+
+@pytest.mark.parametrize("family", [socket.AF_INET, socket.AF_INET6])
+def test_discover_on_loopback_with_a_listening_port(family: int) -> None:
+    with _port(family, listen=True) as open_port, _closed_port(family) as closed_port:
+        data = _discover(family, f"{open_port},{closed_port}")
+    block = data["host_discovery"]
+    assert isinstance(block, dict)
+    (host,) = block["hosts"]
+    assert host["address"] == LOOPBACKS[family]
+    assert host["classification"] == "tcp_responsive"
+    assert host["open_ports"] == [open_port]
+    assert (host["closed"], host["ports_tested"], host["gaps"]) == (1, 2, [])
+    results = data["results"]
+    assert isinstance(results, list)
+    assert len(results) == 2  # the two probes of the scan, and nothing else
+
+
+@pytest.mark.parametrize("family", [socket.AF_INET, socket.AF_INET6])
+def test_discover_on_loopback_with_only_a_refused_port(family: int) -> None:
+    with _closed_port(family) as closed_port:
+        data = _discover(family, str(closed_port))
+    block = data["host_discovery"]
+    assert isinstance(block, dict)
+    (host,) = block["hosts"]
+    assert (host["classification"], host["closed"], host["gaps"]) == (
+        "tcp_response_observed",
+        1,
+        [],
+    )

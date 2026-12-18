@@ -49,6 +49,12 @@ A scan profile (``ScanRequest.profile``) only names where the ports came
 from. The request carries the profile's ports like any other ports, so they
 pass the same checks and limits; the request is refused unless its ports are
 exactly the profile's ports, so a report never names a profile it did not use.
+
+Host discovery (``ScanRequest.discover``) adds no network activity at all.
+After the scan (finished or interrupted), ``discovery.build_host_evidence``
+groups the results already collected by planned address and the summary
+gets the host-level evidence (``ScanSummary.hosts``). Without it, nothing
+changes.
 """
 
 import dataclasses
@@ -69,6 +75,7 @@ from netsentinel.config import (
     MAX_TOTAL_PROBES,
     ScanConfig,
 )
+from netsentinel.discovery import build_host_evidence
 from netsentinel.errors import (
     NoResolvableTargets,
     PortSpecError,
@@ -117,14 +124,20 @@ class ScanRequest:
     ``profile`` is the name of the built-in profile the ports came from, or
     ``None`` when they were given explicitly (``-p``). With a profile, the
     ports must be exactly that profile's ports.
+
+    ``discover`` asks for host-level TCP evidence in the summary; it changes
+    nothing about what is scanned.
     """
 
     targets: tuple[str, ...]
     ports: tuple[int, ...]
     config: ScanConfig = field(default_factory=ScanConfig)
     profile: str | None = None
+    discover: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.discover) is not bool:
+            raise TypeError("discover must be a bool")
         if not self.ports:
             raise PortSpecError("at least one port is required")
         if len(self.ports) > MAX_PORTS:
@@ -231,6 +244,7 @@ class _ScanPlan:
     workers: int = DEFAULT_WORKERS
     banner: bool = False
     profile: str | None = None
+    discover: bool = False
 
 
 _NETWORK_TYPES = (ipaddress.IPv4Network, ipaddress.IPv6Network)
@@ -458,6 +472,7 @@ def _plan_scan(request: ScanRequest, deps: ScanDeps) -> _ScanPlan:
         workers=config.workers,
         banner=config.banner,
         profile=request.profile,
+        discover=request.discover,
     )
 
 
@@ -736,4 +751,23 @@ def run_scan(request: ScanRequest, deps: ScanDeps | None = None) -> ScanSummary:
     """
     deps = deps if deps is not None else ScanDeps()
     plan = _plan_scan(request, deps)
-    return _execute_plan(plan, deps, _now_function(deps))
+    try:
+        summary = _execute_plan(plan, deps, _now_function(deps))
+    except ScanInterrupted as interrupted:
+        interrupted.summary = _with_hosts(plan, interrupted.summary)
+        raise
+    return _with_hosts(plan, summary)
+
+
+def _with_hosts(plan: _ScanPlan, summary: ScanSummary) -> ScanSummary:
+    """Add the host-level evidence if host discovery was requested.
+
+    Pure aggregation of ``summary.results`` against the plan: no socket,
+    no lookup. The port results are complete unless the port scan itself
+    was interrupted (an interrupted banner collection leaves them complete).
+    """
+    if not plan.discover:
+        return summary
+    complete = not summary.interrupted or summary.banner_interrupted
+    hosts = build_host_evidence(plan.items, plan.ports, summary.results, complete=complete)
+    return dataclasses.replace(summary, hosts=hosts)

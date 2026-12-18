@@ -229,6 +229,15 @@ def build_parser() -> argparse.ArgumentParser:
             f"these connections count toward the limit of {MAX_TOTAL_PROBES} per run"
         ),
     )
+    parser.add_argument(
+        "--discover",
+        action="store_true",
+        help=(
+            "also classify each scanned address from the TCP results already collected "
+            "(tcp_responsive, tcp_response_observed, no_response_observed or inconclusive); "
+            "sends no extra probes. Silence never proves a host is offline"
+        ),
+    )
     parser.add_argument("--format", choices=FORMATS, default="text", help="report format")
     parser.add_argument(
         "-o",
@@ -561,7 +570,13 @@ def main(  # noqa: PLR0911, PLR0912
         )
         try:
             summary = run_scan(
-                ScanRequest(tuple(args.targets), ports, config, profile=args.profile),
+                ScanRequest(
+                    tuple(args.targets),
+                    ports,
+                    config,
+                    profile=args.profile,
+                    discover=args.discover,
+                ),
                 _with_notices(deps, err),
             )
         except ScanInterrupted as interrupted:

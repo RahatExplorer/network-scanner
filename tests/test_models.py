@@ -313,7 +313,7 @@ def test_summary_banner_interrupted_defaults_to_false() -> None:
     summary = ScanSummary(moment, moment, ())
     assert summary.banner_interrupted is False
     names = [field.name for field in dataclasses.fields(ScanSummary)]
-    assert names[-2:] == ["banner_interrupted", "profile"]
+    assert names[-3:] == ["banner_interrupted", "profile", "hosts"]
 
 
 def test_summary_profile_defaults_to_none() -> None:

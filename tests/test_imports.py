@@ -29,6 +29,7 @@ EXPECTED_MODULES = {
     "netsentinel.__main__",
     "netsentinel.cli",
     "netsentinel.config",
+    "netsentinel.discovery",
     "netsentinel.errors",
     "netsentinel.known_ports",
     "netsentinel.models",
@@ -299,6 +300,7 @@ ALLOWED_IMPORTS = {
     "models": set(),
     "known_ports": set(),
     "profiles": {"errors", "config"},
+    "discovery": {"models"},
     "validator": {"errors", "config", "models"},
     "resolver": {"errors", "config", "models"},
     "safety": {"errors", "config", "models"},
@@ -320,6 +322,7 @@ ALLOWED_IMPORTS = {
         "known_ports",
         "_banner",
         "profiles",
+        "discovery",
     },
     "cli": {
         "__init__",

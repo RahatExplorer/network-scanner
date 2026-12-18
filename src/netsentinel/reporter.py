@@ -18,6 +18,13 @@ The scan profile is the same in every format: the text report has a
 ``Profile:`` line, JSON a top-level ``scan_profile`` and CSV a ``scan_profile``
 column. Without a profile the text report has no such line, JSON has
 ``null`` and the CSV cell is empty. Only built-in profile names are accepted.
+
+Host discovery (``summary.hosts``) is reported only when it was requested:
+the text report gets a "Host discovery" section with each address's
+classification, evidence and limitations, JSON a top-level
+``host_discovery`` object (added after every other key), and CSV a final
+``host_classification`` column holding the classification of each row's
+target and address. Without it every format is exactly as before.
 """
 
 import csv
@@ -33,6 +40,8 @@ from netsentinel.models import (
     BannerInfo,
     BannerStatus,
     ErrorInfo,
+    HostClassification,
+    HostEvidence,
     ScanResult,
     ScanStatus,
     ScanSummary,
@@ -63,6 +72,8 @@ CSV_COLUMNS = (
     "banner_error_message",
     "scan_profile",
 )
+# The CSV columns with host discovery: one more, last.
+DISCOVERY_CSV_COLUMNS = (*CSV_COLUMNS, "host_classification")
 # A text cell whose first character (after leading spaces) is one of these
 # could be read as a formula by a spreadsheet. Tab, CR and LF cannot survive
 # sanitize_ascii; they are listed so the guard does not depend on that.
@@ -87,6 +98,18 @@ TEXT_BANNER_LIMIT = 100
 BANNER_CUT_NOTE = (
     f"Banners longer than {TEXT_BANNER_LIMIT} bytes are shortened here; "
     "the JSON and CSV reports have them in full."
+)
+DISCOVERY_HEADING = "Host discovery (from the TCP results above; no other probes were sent):"
+_DISCOVERY_HEADERS = ("TARGET", "ADDRESS", "CLASSIFICATION", "EVIDENCE")
+DISCOVERY_NOTES = (
+    "tcp_responsive: a TCP connection was accepted on at least one tested port.",
+    "tcp_response_observed: a tested port refused the connection; none accepted it.",
+    "no_response_observed: every tested port timed out.",
+    "inconclusive: no response was seen, and errors, untested ports or a",
+    "  failed lookup leave the evidence incomplete.",
+    "TCP silence does not prove a host is offline or absent: a firewall can drop",
+    "the probes, and the ports tested may simply be unused. A response may come",
+    "from a firewall, proxy or other middlebox rather than the host itself.",
 )
 
 
@@ -126,9 +149,77 @@ def _profile(summary: ScanSummary) -> str | None:
     return name
 
 
+def _hosts(summary: ScanSummary) -> tuple[HostEvidence, ...] | None:
+    """The summary's host evidence, checked: ``None`` or a tuple of evidence."""
+    hosts = summary.hosts
+    if hosts is None:
+        return None
+    if type(hosts) is not tuple or any(type(host) is not HostEvidence for host in hosts):
+        raise ReportError("cannot write report: host discovery data is not valid")
+    return hosts
+
+
+def _evidence_text(host: HostEvidence) -> str:
+    """One host's evidence in words, e.g. ``1 open (22), 19 closed; 20/20 ports tested``."""
+    if host.address is None:
+        return "target not resolved; no port tested"
+    parts = []
+    if host.open_ports:
+        shown = ", ".join(map(str, host.open_ports[:5]))
+        more = ", ..." if len(host.open_ports) > 5 else ""
+        parts.append(f"{len(host.open_ports)} open ({shown}{more})")
+    for count, label in (
+        (host.closed, "closed"),
+        (host.filtered, "filtered"),
+        (host.errors, "error"),
+        (host.not_tested, "not tested"),
+    ):
+        if count:
+            parts.append(f"{count} {label}")
+    text = f"{', '.join(parts)}; {host.ports_tested}/{host.ports_planned} ports tested"
+    if host.gaps:
+        text += f"; incomplete: {', '.join(map(str, host.gaps))}"
+    return text
+
+
+def _discovery_lines(hosts: tuple[HostEvidence, ...]) -> list[str]:
+    """The text report's host discovery section."""
+    rows = [
+        (
+            sanitize_ascii(host.target),
+            sanitize_ascii(host.address or "-"),
+            str(host.classification),
+            _evidence_text(host),
+        )
+        for host in hosts
+    ]
+    widths = [
+        max([len(_DISCOVERY_HEADERS[column]), *(len(row[column]) for row in rows)])
+        for column in range(len(_DISCOVERY_HEADERS) - 1)
+    ]
+
+    def render(cells: tuple[str, ...]) -> str:
+        padded = [cell.ljust(width) for cell, width in zip(cells, widths, strict=False)]
+        return "  ".join([*padded, cells[-1]]).rstrip()
+
+    counts = dict.fromkeys(HostClassification, 0)
+    for host in hosts:
+        counts[host.classification] += 1
+    lines = ["", DISCOVERY_HEADING, render(_DISCOVERY_HEADERS)]
+    lines.extend(render(row) for row in rows)
+    lines.append(
+        "Hosts: "
+        + ", ".join(f"{counts[kind]} {kind}" for kind in HostClassification)
+        + f" ({len(hosts)} addresses)"
+    )
+    lines.extend(DISCOVERY_NOTES)
+    return lines
+
+
 def format_text(summary: ScanSummary, *, show_closed: bool = False) -> str:
     """Render a human-readable table. Closed ports are hidden unless requested."""
     profile = _profile(summary)
+    hosts = _hosts(summary)
     shown = [
         result
         for result in summary.results
@@ -183,6 +274,8 @@ def format_text(summary: ScanSummary, *, show_closed: bool = False) -> str:
     if any(result.service is not None for result in shown):
         lines.append(SERVICE_NOTE)
     lines.extend(_banner_lines(shown))
+    if hosts is not None:
+        lines.extend(_discovery_lines(hosts))
     return "\n".join(lines) + "\n"
 
 
@@ -221,7 +314,8 @@ def _banner_lines(shown: list[ScanResult]) -> list[str]:
 def to_json_obj(summary: ScanSummary) -> dict[str, object]:
     """Return the JSON-ready report structure."""
     profile = _profile(summary)
-    return {
+    hosts = _hosts(summary)
+    report: dict[str, object] = {
         "schema_version": SCHEMA_VERSION,
         "tool": "netsentinel",
         "version": __version__,
@@ -232,6 +326,15 @@ def to_json_obj(summary: ScanSummary) -> dict[str, object]:
         "results": [result.to_dict() for result in summary.results],
         "scan_profile": profile,
     }
+    if hosts is not None:
+        counts = dict.fromkeys(map(str, HostClassification), 0)
+        for host in hosts:
+            counts[str(host.classification)] += 1
+        report["host_discovery"] = {
+            "counts": counts,
+            "hosts": [host.to_dict() for host in hosts],
+        }
+    return report
 
 
 def format_json(summary: ScanSummary) -> str:
@@ -321,7 +424,9 @@ def _csv_banner(result: ScanResult) -> tuple[str, ...]:
     )
 
 
-def _csv_row(result: object, profile: str) -> tuple[str, ...]:
+def _csv_row(
+    result: object, profile: str, classes: dict[tuple[str, str | None], str] | None = None
+) -> tuple[str, ...]:
     if type(result) is not ScanResult:
         raise _csv_error("result", "is not a scan result")
     if type(result.status) is not ScanStatus:
@@ -343,7 +448,16 @@ def _csv_row(result: object, profile: str) -> tuple[str, ...]:
         "" if result.service is None else SERVICE_BASIS_PORT,
         *_csv_banner(result),
         profile,
+        *(() if classes is None else (_csv_class(result, classes),)),
     )
+
+
+def _csv_class(result: ScanResult, classes: dict[tuple[str, str | None], str]) -> str:
+    """The ``host_classification`` cell: the class of the row's target and address."""
+    try:
+        return classes[result.target, result.address]
+    except KeyError:
+        raise _csv_error("host_classification", "has no host for this row") from None
 
 
 def format_csv(summary: ScanSummary) -> str:
@@ -358,7 +472,15 @@ def format_csv(summary: ScanSummary) -> str:
     if type(summary.results) is not tuple:
         raise _csv_error("results", "are not a tuple")
     profile = _profile(summary) or ""
-    rows = [CSV_COLUMNS, *(_csv_row(result, profile) for result in summary.results)]
+    hosts = _hosts(summary)
+    if hosts is None:
+        rows = [CSV_COLUMNS, *(_csv_row(result, profile) for result in summary.results)]
+    else:
+        classes = {(host.target, host.address): str(host.classification) for host in hosts}
+        rows = [
+            DISCOVERY_CSV_COLUMNS,
+            *(_csv_row(result, profile, classes) for result in summary.results),
+        ]
     buffer = io.StringIO()
     csv.writer(buffer, lineterminator="\n").writerows(rows)
     return buffer.getvalue()
