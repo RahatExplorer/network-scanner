@@ -20,11 +20,13 @@ from typing import Final, TextIO
 
 from netsentinel import __version__
 from netsentinel.config import (
+    BANNER_MAX_BYTES,
     DEFAULT_DNS_TIMEOUT,
     DEFAULT_RATE,
     DEFAULT_TIMEOUT,
     DEFAULT_WORKERS,
     MAX_RATE,
+    MAX_TOTAL_PROBES,
     MAX_WORKERS,
     MIN_RATE,
     MIN_WORKERS,
@@ -160,6 +162,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-public",
         action="store_true",
         help="permit scanning public addresses you are authorized to test",
+    )
+    parser.add_argument(
+        "--banner",
+        action="store_true",
+        help=(
+            "after the scan, open one new connection to each open port and read up to "
+            f"{BANNER_MAX_BYTES} bytes the service sends on its own (nothing is sent); "
+            f"these connections count toward the limit of {MAX_TOTAL_PROBES} per run"
+        ),
     )
     parser.add_argument("--format", choices=FORMATS, default="text", help="report format")
     parser.add_argument(
@@ -424,6 +435,15 @@ def _report_skipped(summary: ScanSummary, err: TextIO) -> None:
         err.write(f"{PROG}: {sanitize_ascii(target)}: skipped {' and '.join(parts)}\n")
 
 
+def _interrupted_message(summary: ScanSummary) -> str:
+    if summary.banner_interrupted:
+        return (
+            "interrupted during banner collection; the port results are complete; "
+            "reporting partial results"
+        )
+    return "interrupted; reporting partial results"
+
+
 def _emit(
     summary: ScanSummary,
     args: argparse.Namespace,
@@ -479,13 +499,14 @@ def main(  # noqa: PLR0911, PLR0912
             family=args.family,
             rate=parse_rate(args.rate),
             workers=parse_workers(args.workers),
+            banner=args.banner,
         )
         try:
             summary = run_scan(
                 ScanRequest(tuple(args.targets), ports, config), _with_notices(deps, err)
             )
         except ScanInterrupted as interrupted:
-            err.write(f"{PROG}: interrupted; reporting partial results\n")
+            err.write(f"{PROG}: {_interrupted_message(interrupted.summary)}\n")
             try:
                 _emit(interrupted.summary, args, out, err)
             except NetSentinelError as exc:

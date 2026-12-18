@@ -1,5 +1,7 @@
 import dataclasses
 import ipaddress
+import itertools
+import logging
 import socket
 import threading
 import time
@@ -10,7 +12,8 @@ from typing import Any
 import pytest
 
 from netsentinel import scanner, service
-from netsentinel.config import ScanConfig
+from netsentinel._ratelimit import new_gate
+from netsentinel.config import MAX_TOTAL_PROBES, ScanConfig
 from netsentinel.errors import (
     NoResolvableTargets,
     PortSpecError,
@@ -18,7 +21,7 @@ from netsentinel.errors import (
     TargetSpecError,
     ValidationError,
 )
-from netsentinel.models import ScanResult, ScanStatus, Target
+from netsentinel.models import BannerInfo, BannerStatus, ScanResult, ScanStatus, Target
 from netsentinel.resolver import resolve_literal
 from netsentinel.service import ScanDeps, ScanInterrupted, ScanRequest, run_scan
 
@@ -944,3 +947,371 @@ def test_service_naming_never_uses_the_os_services_database(
     net = fake_network({("10.0.0.5", 22): None})
     summary = run_scan(ScanRequest(("10.0.0.5",), (22,)), _deps(net=net))
     assert summary.results[0].service == "ssh"
+
+
+# --- banner collection (P4.1.2) -------------------------------------------------------
+
+_OPEN = {("10.0.0.5", 22): None, ("10.0.0.5", 25): None, ("10.0.0.5", 80): TimeoutError}
+_REPLIES = {
+    ("10.0.0.5", 22): [b"SSH-2.0-Test\r\nextra"],
+    ("10.0.0.5", 25): [b""],
+}
+
+
+def _banner_request(
+    ports: tuple[int, ...] = (21, 22, 25, 80), *, workers: int = 1, banner: bool = True
+) -> ScanRequest:
+    config = ScanConfig(rate=10, workers=workers, banner=banner)
+    return ScanRequest(("10.0.0.5", "missing.test"), ports, config)
+
+
+def _banner_deps(net: Any, notices: list[str] | None = None, **kwargs: Any) -> ScanDeps:
+    notice = notices.append if notices is not None else None
+    return ScanDeps(
+        getaddrinfo=kwargs.pop("dns", None), socket_factory=net, notice=notice, **kwargs
+    )
+
+
+def _banners(summary: Any) -> list[tuple[Any, ...]]:
+    return [
+        (r.target, r.port, r.status, None if r.banner is None else r.banner.status)
+        for r in summary.results
+    ]
+
+
+class _Recorder:
+    """Socket factory around a FakeNetwork that records, for each socket:
+    the limiter's virtual time, the thread, and how many sockets were open."""
+
+    def __init__(self, net: Any, limiter_time: Any, *, interrupt_at: int | None = None) -> None:
+        self.net = net
+        self.limiter_time = limiter_time
+        self.interrupt_at = interrupt_at
+        self.times: list[float] = []
+        self.threads: list[str] = []
+        self.open_before: list[int] = []
+
+    def __call__(self, family: int, type_: int) -> Any:
+        if self.interrupt_at == len(self.times) + 1:
+            raise KeyboardInterrupt
+        self.open_before.append(sum(not sock.closed for sock in self.net.sockets))
+        sock = self.net(family, type_)
+        self.times.append(self.limiter_time.last.monotonic())
+        self.threads.append(threading.current_thread().name)
+        return sock
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_banners_are_read_only_from_open_ports_in_plan_order(
+    fake_dns: Callable[..., Any], fake_network: Callable[..., Any], workers: int
+) -> None:
+    net = fake_network(_OPEN, replies=_REPLIES)
+    notices: list[str] = []
+    summary = run_scan(_banner_request(workers=workers), _banner_deps(net, notices, dns=fake_dns()))
+    assert _banners(summary) == [
+        ("10.0.0.5", 21, ScanStatus.CLOSED, None),
+        ("10.0.0.5", 22, ScanStatus.OPEN, BannerStatus.RECEIVED),
+        ("10.0.0.5", 25, ScanStatus.OPEN, BannerStatus.NO_DATA),
+        ("10.0.0.5", 80, ScanStatus.FILTERED, None),
+        ("missing.test", None, ScanStatus.UNRESOLVED, None),
+    ]
+    assert summary.results[1].banner == BannerInfo(BannerStatus.RECEIVED, b"SSH-2.0-Test\r\n")
+    # Four probes, then one banner connection per open port, in plan order.
+    assert net.endpoints[4:] == [("10.0.0.5", 22), ("10.0.0.5", 25)]
+    assert len(net.sockets) == 6
+    assert all(sock.closed for sock in net.sockets)
+    assert {endpoint for endpoint, _size in net.recvs} == {("10.0.0.5", 22), ("10.0.0.5", 25)}
+    assert notices == ["collecting banners from 2 open port(s), one at a time"]
+    assert summary.interrupted is False
+    assert summary.banner_interrupted is False
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_banner_collection_changes_no_other_field(
+    fake_dns: Callable[..., Any],
+    fake_network: Callable[..., Any],
+    fake_clock: Callable[..., Any],
+    fixed_now: Any,
+    workers: int,
+) -> None:
+    def run(banner: bool) -> Any:
+        net = fake_network(_OPEN, replies=_REPLIES)
+        deps = _banner_deps(net, dns=fake_dns(), clock=fake_clock(), now=fixed_now)
+        return run_scan(_banner_request(workers=workers, banner=banner), deps)
+
+    with_banners, without = run(True), run(False)
+    assert [dataclasses.replace(r, banner=None) for r in with_banners.results] == list(
+        without.results
+    )
+    assert all(r.banner is None for r in without.results)
+    assert with_banners.counts() == without.counts()
+
+
+def test_without_banner_nothing_is_read_and_no_socket_is_added(
+    fake_dns: Callable[..., Any], fake_network: Callable[..., Any]
+) -> None:
+    net = fake_network(_OPEN, replies=_REPLIES)
+    notices: list[str] = []
+    summary = run_scan(_banner_request(banner=False), _banner_deps(net, notices, dns=fake_dns()))
+    assert len(net.sockets) == 4
+    assert net.recvs == []
+    assert notices == []
+    assert all(r.banner is None for r in summary.results)
+    assert ScanConfig().banner is False
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_banner_sockets_follow_the_scan_rate_limit_one_at_a_time(
+    fake_dns: Callable[..., Any], fake_network: Callable[..., Any], limiter_time: Any, workers: int
+) -> None:
+    net = fake_network(_OPEN, replies=_REPLIES)
+    recorder = _Recorder(net, limiter_time)
+    run_scan(_banner_request(workers=workers), _banner_deps(recorder, dns=fake_dns()))
+    interval = 1 / 10
+    assert len(recorder.times) == 6
+    assert recorder.times == pytest.approx([k * interval for k in range(6)])
+    gaps = [b - a for a, b in itertools.pairwise(recorder.times)]
+    assert all(gap >= interval - 1e-9 for gap in gaps)
+    # Banner sockets are created in the calling thread with nothing else open.
+    assert recorder.threads[4:] == [threading.current_thread().name] * 2
+    assert recorder.open_before[4:] == [0, 0]
+
+
+def test_banner_connections_go_only_to_the_planned_addresses(
+    fake_dns: Callable[..., Any], answers: Any, fake_network: Callable[..., Any]
+) -> None:
+    dns = fake_dns({"host.test": answers(["10.0.0.7", "fd00::7"], ["8.8.8.8"])})
+    net = fake_network({("10.0.0.7", 22): None, ("fd00::7", 22): None})
+    request = ScanRequest(("host.test",), (22,), ScanConfig(rate=100, banner=True))
+    summary = run_scan(request, _banner_deps(net, dns=dns))
+    assert dns.hosts == ["host.test"]
+    assert net.endpoints == [("10.0.0.7", 22), ("fd00::7", 22)] * 2
+    assert [r.banner for r in summary.results] == [BannerInfo(BannerStatus.TIMEOUT)] * 2
+
+
+def test_port_closed_before_its_banner_read_keeps_its_open_status(
+    fake_network: Callable[..., Any],
+) -> None:
+    net = fake_network(
+        {("10.0.0.5", 22): None}, later={("10.0.0.5", 22): ConnectionRefusedError(111, "refused")}
+    )
+    request = ScanRequest(("10.0.0.5",), (22,), ScanConfig(banner=True))
+    (result,) = run_scan(request, _banner_deps(net)).results
+    assert result.status is ScanStatus.OPEN
+    assert result.service == "ssh"
+    assert result.banner is not None
+    assert result.banner.status is BannerStatus.ERROR
+    assert result.banner.error is not None
+    assert result.banner.error.type_name == "ConnectionRefusedError"
+
+
+@pytest.mark.parametrize(
+    ("port_count", "read", "skipped"),
+    [(1021, 3, 0), (1022, 2, 1), (1023, 1, 2), (1024, 0, 3)],
+)
+def test_banner_connections_share_the_connection_limit(
+    fake_network: Callable[..., Any], port_count: int, read: int, skipped: int
+) -> None:
+    net = fake_network({("10.0.0.5", 1): None, ("10.0.0.5", 2): None, ("10.0.0.5", 3): None})
+    notices: list[str] = []
+    request = ScanRequest(
+        ("10.0.0.5",), tuple(range(1, port_count + 1)), ScanConfig(rate=100, banner=True)
+    )
+    summary = run_scan(request, _banner_deps(net, notices))
+    assert len(net.sockets) == port_count + read <= MAX_TOTAL_PROBES
+    statuses = [r.banner.status for r in summary.results[:3] if r.banner is not None]
+    assert statuses == [BannerStatus.TIMEOUT] * read + [BannerStatus.SKIPPED] * skipped
+    assert all(r.banner is None for r in summary.results[3:])
+    expected = []
+    if skipped:
+        expected.append(
+            f"banner collection skipped for {skipped} open port(s): "
+            "the limit of 1024 connections per run was reached"
+        )
+    if read:
+        expected.append(f"collecting banners from {read} open port(s), one at a time")
+    assert notices == expected
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_interrupted_scan_reads_no_banner_and_marks_open_rows_interrupted(
+    fake_network: Callable[..., Any], workers: int
+) -> None:
+    net = fake_network(
+        {("10.0.0.5", 22): None, ("10.0.0.5", 80): KeyboardInterrupt}, replies=_REPLIES
+    )
+    request = ScanRequest(
+        ("10.0.0.5",), (22, 25, 80), ScanConfig(rate=100, workers=workers, banner=True)
+    )
+    with pytest.raises(ScanInterrupted) as info:
+        run_scan(request, _banner_deps(net))
+    partial = info.value.summary
+    assert partial.interrupted is True
+    assert partial.banner_interrupted is False
+    assert net.recvs == []
+    assert partial.results[0].port == 22
+    for result in partial.results:
+        expected = BannerStatus.INTERRUPTED if result.status is ScanStatus.OPEN else None
+        assert (None if result.banner is None else result.banner.status) == expected
+
+
+def test_interrupted_scan_without_banner_marks_nothing(fake_network: Callable[..., Any]) -> None:
+    net = fake_network({("10.0.0.5", 22): None, ("10.0.0.5", 80): KeyboardInterrupt})
+    with pytest.raises(ScanInterrupted) as info:
+        run_scan(ScanRequest(("10.0.0.5",), (22, 25, 80)), _banner_deps(net))
+    assert [r.banner for r in info.value.summary.results] == [None, None]
+
+
+_THREE_OPEN = {("10.0.0.5", 21): None, ("10.0.0.5", 22): None, ("10.0.0.5", 23): None}
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize("stop_at", [0, 1, 2])
+def test_ctrl_c_during_banner_reads_keeps_every_port_result_and_earlier_banners(
+    fake_dns: Callable[..., Any], fake_network: Callable[..., Any], workers: int, stop_at: int
+) -> None:
+    ports = (21, 22, 23)
+    replies = {("10.0.0.5", port): [f"banner {port}\n".encode()] for port in ports}
+    replies[("10.0.0.5", ports[stop_at])] = [b"partial", KeyboardInterrupt]
+    net = fake_network(_THREE_OPEN, replies=replies)
+    request = ScanRequest(
+        ("10.0.0.5", "missing.test"), ports, ScanConfig(rate=100, workers=workers, banner=True)
+    )
+    with pytest.raises(ScanInterrupted) as info:
+        run_scan(request, _banner_deps(net, dns=fake_dns()))
+    partial = info.value.summary
+    assert partial.interrupted is True
+    assert partial.banner_interrupted is True
+    assert [(r.port, r.status) for r in partial.results] == [
+        (21, ScanStatus.OPEN),
+        (22, ScanStatus.OPEN),
+        (23, ScanStatus.OPEN),
+        (None, ScanStatus.UNRESOLVED),
+    ]
+    banners = [r.banner for r in partial.results[:3]]
+    assert banners[:stop_at] == [
+        BannerInfo(BannerStatus.RECEIVED, f"banner {port}\n".encode()) for port in ports[:stop_at]
+    ]
+    assert banners[stop_at:] == [BannerInfo(BannerStatus.INTERRUPTED)] * (3 - stop_at)
+    assert partial.results[3].banner is None
+    # No socket was created after the interrupted one, and every socket is closed.
+    assert len(net.sockets) == 3 + stop_at + 1
+    assert all(sock.closed for sock in net.sockets)
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_ctrl_c_while_creating_a_banner_socket_cancels_the_rest(
+    fake_network: Callable[..., Any], limiter_time: Any, workers: int
+) -> None:
+    net = fake_network(_THREE_OPEN)
+    recorder = _Recorder(net, limiter_time, interrupt_at=5)  # the second banner socket
+    request = ScanRequest(
+        ("10.0.0.5",), (21, 22, 23), ScanConfig(rate=100, workers=workers, banner=True)
+    )
+    with pytest.raises(ScanInterrupted) as info:
+        run_scan(request, _banner_deps(recorder))
+    banners = [r.banner for r in info.value.summary.results]
+    assert banners == [
+        BannerInfo(BannerStatus.TIMEOUT),
+        BannerInfo(BannerStatus.INTERRUPTED),
+        BannerInfo(BannerStatus.INTERRUPTED),
+    ]
+    assert len(net.sockets) == 4
+
+
+def test_ctrl_c_keeps_skipped_rows_skipped(fake_network: Callable[..., Any]) -> None:
+    net = fake_network(
+        {("10.0.0.5", 1): None, ("10.0.0.5", 2): None, ("10.0.0.5", 3): None},
+        replies={("10.0.0.5", 1): [KeyboardInterrupt]},
+    )
+    request = ScanRequest(("10.0.0.5",), tuple(range(1, 1023)), ScanConfig(rate=100, banner=True))
+    with pytest.raises(ScanInterrupted) as info:
+        run_scan(request, _banner_deps(net))
+    assert [r.banner.status for r in info.value.summary.results[:3] if r.banner] == [
+        BannerStatus.INTERRUPTED,
+        BannerStatus.INTERRUPTED,
+        BannerStatus.SKIPPED,
+    ]
+
+
+def test_finished_at_is_read_after_the_last_banner(fake_network: Callable[..., Any]) -> None:
+    net = fake_network({("10.0.0.5", 22): None}, replies={("10.0.0.5", 22): [b"x\n"]})
+    reads_seen: list[int] = []
+
+    def now() -> datetime:
+        reads_seen.append(len(net.recvs))
+        return datetime(2026, 1, 1, tzinfo=UTC)
+
+    run_scan(ScanRequest(("10.0.0.5",), (22,), ScanConfig(banner=True)), _banner_deps(net, now=now))
+    assert reads_seen == [0, 1]  # started_at before any read, finished_at after
+
+
+def test_banner_content_is_never_logged(
+    fake_network: Callable[..., Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="netsentinel")
+    net = fake_network({("10.0.0.5", 22): None}, replies={("10.0.0.5", 22): [b"SECRET-42\r\n"]})
+    run_scan(ScanRequest(("10.0.0.5",), (22,), ScanConfig(banner=True)), _banner_deps(net))
+    assert "SECRET" not in caplog.text
+    assert "banner collection: 1 read, 0 skipped for the connection limit" in caplog.text
+
+
+def test_results_that_do_not_match_the_plan_are_refused_before_any_connection(
+    fake_dns: Callable[..., Any], fake_network: Callable[..., Any]
+) -> None:
+    plan = service._plan_scan(_banner_request(), ScanDeps(getaddrinfo=fake_dns()))
+    good = (
+        *(ScanResult("10.0.0.5", "10.0.0.5", port, ScanStatus.OPEN) for port in plan.ports),
+        plan.items[1],
+    )
+    assert isinstance(plan.items[1], ScanResult)
+    wrong_address = (dataclasses.replace(good[0], address="10.0.0.9"), *good[1:])
+    wrong_placeholder = (*good[:-1], dataclasses.replace(good[-1], target="other.test"))
+    for results in (good[:-1], wrong_address, wrong_placeholder):
+        net = fake_network()
+        gate = new_gate(plan.rate, None)
+        with pytest.raises(RuntimeError, match="do not match the scan plan"):
+            service._collect_banners(plan, results, ScanDeps(socket_factory=net), gate, _utc)
+        assert net.sockets == []
+
+
+def test_a_cancelled_gate_during_banner_collection_is_a_bug(
+    fake_dns: Callable[..., Any], fake_network: Callable[..., Any]
+) -> None:
+    plan = service._plan_scan(_banner_request(), ScanDeps(getaddrinfo=fake_dns()))
+    results = (
+        *(ScanResult("10.0.0.5", "10.0.0.5", port, ScanStatus.OPEN) for port in plan.ports),
+        plan.items[1],
+    )
+    gate = new_gate(plan.rate, None)
+    gate.cancel()
+    net = fake_network()
+    with pytest.raises(RuntimeError, match="gate was cancelled"):
+        service._collect_banners(plan, results, ScanDeps(socket_factory=net), gate, _utc)
+    assert net.sockets == []
+
+
+def _utc() -> datetime:
+    return datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def test_plan_carries_the_banner_setting(fake_dns: Callable[..., Any]) -> None:
+    assert service._plan_scan(_banner_request(), ScanDeps(getaddrinfo=fake_dns())).banner
+    plain = service._plan_scan(_banner_request(banner=False), ScanDeps(getaddrinfo=fake_dns()))
+    assert plain.banner is False
+
+
+def test_ctrl_c_during_the_banner_notice_reads_nothing_and_keeps_the_ports(
+    fake_network: Callable[..., Any],
+) -> None:
+    def notice(_message: str) -> None:
+        raise KeyboardInterrupt
+
+    net = fake_network(_THREE_OPEN)
+    request = ScanRequest(("10.0.0.5",), (21, 22, 23), ScanConfig(rate=100, banner=True))
+    with pytest.raises(ScanInterrupted) as info:
+        run_scan(request, ScanDeps(socket_factory=net, notice=notice))
+    partial = info.value.summary
+    assert partial.banner_interrupted is True
+    assert [r.banner for r in partial.results] == [BannerInfo(BannerStatus.INTERRUPTED)] * 3
+    assert len(net.sockets) == 3

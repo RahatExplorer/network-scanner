@@ -45,8 +45,17 @@ MAX_PORT_SPEC_LENGTH: Final = 4096
 MAX_TARGETS: Final = 64
 MAX_TARGET_LENGTH: Final = 255
 
-# Upper bound on (address, port) probes per invocation.
+# Upper bound on (address, port) probes per invocation. With --banner, banner
+# connections share this limit: together with the probes, a run never makes
+# more than MAX_TOTAL_PROBES connection attempts.
 MAX_TOTAL_PROBES: Final = 1024
+
+# Banner collection (--banner). After the scan, each open port gets one new
+# connection that only reads, never sends. Reading stops at the first LF, at
+# BANNER_MAX_BYTES bytes, when the peer closes, or when BANNER_READ_SECONDS
+# have passed since the connection was made (one deadline for the whole read).
+BANNER_MAX_BYTES: Final = 1024
+BANNER_READ_SECONDS: Final = 2.0
 
 # Shortest CIDR prefix accepted for a target range: at most 1024 addresses
 # per range. Ranges are also bounded together, by MAX_TOTAL_PROBES.
@@ -134,6 +143,7 @@ class ScanConfig:
     family: int | None = None
     rate: float = DEFAULT_RATE
     workers: int = DEFAULT_WORKERS
+    banner: bool = False
 
     def __post_init__(self) -> None:
         timeout = check_seconds(
@@ -151,5 +161,7 @@ class ScanConfig:
         check_workers(self.workers)
         if not isinstance(self.allow_public, bool):
             raise ConfigError("allow_public must be a boolean")
+        if not isinstance(self.banner, bool):
+            raise ConfigError("banner must be a boolean")
         if self.family is not None and self.family not in SUPPORTED_FAMILIES:
             raise ConfigError("family must be AF_INET, AF_INET6 or None")

@@ -8,7 +8,10 @@ from datetime import UTC, datetime
 import pytest
 
 from netsentinel.models import (
+    BANNER_NOT_REQUESTED,
     SERVICE_BASIS_PORT,
+    BannerInfo,
+    BannerStatus,
     ErrorInfo,
     HostName,
     ResolvedAddress,
@@ -16,6 +19,7 @@ from netsentinel.models import (
     ScanStatus,
     ScanSummary,
     Target,
+    escape_bytes,
 )
 
 
@@ -114,6 +118,11 @@ def test_scan_result_to_dict() -> None:
         "error": {"type": "OSError", "message": "unreachable", "errno": 113, "winerror": None},
         "service": None,
         "service_basis": None,
+        "banner_status": None,
+        "banner": None,
+        "banner_bytes": None,
+        "banner_truncated": None,
+        "banner_error": None,
     }
 
 
@@ -163,6 +172,144 @@ def test_scan_result_to_dict_with_service_names_its_basis() -> None:
         "error",
         "service",
         "service_basis",
+        "banner_status",
+        "banner",
+        "banner_bytes",
+        "banner_truncated",
+        "banner_error",
     ]
     assert (data["service"], data["service_basis"]) == ("ssh", "port")
     assert SERVICE_BASIS_PORT == "port"
+
+
+# --- banner information (P4.1.2) ---------------------------------------------------
+
+
+def test_banner_statuses_are_exactly_the_documented_values() -> None:
+    assert [str(status) for status in BannerStatus] == [
+        "received",
+        "no_data",
+        "timeout",
+        "error",
+        "skipped",
+        "interrupted",
+    ]
+    assert BANNER_NOT_REQUESTED == "not_requested"
+    assert BANNER_NOT_REQUESTED not in {str(status) for status in BannerStatus}
+
+
+@pytest.mark.parametrize(
+    "info",
+    [
+        BannerInfo(BannerStatus.RECEIVED, b"SSH-2.0-x\r\n"),
+        BannerInfo(BannerStatus.RECEIVED, b"x" * 1024, truncated=True),
+        BannerInfo(BannerStatus.NO_DATA),
+        BannerInfo(BannerStatus.TIMEOUT),
+        BannerInfo(BannerStatus.ERROR, error=ErrorInfo("ConnectionRefusedError", "refused")),
+        BannerInfo(BannerStatus.SKIPPED),
+        BannerInfo(BannerStatus.INTERRUPTED),
+    ],
+    ids=lambda info: info.status.value,
+)
+def test_valid_banner_information(info: BannerInfo) -> None:
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        info.data = b"changed"  # type: ignore[misc]
+    assert dataclasses.replace(info) == info
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error"),
+    [
+        ({"status": "received", "data": b"x"}, TypeError),
+        ({"status": BannerStatus.RECEIVED, "data": bytearray(b"x")}, TypeError),
+        ({"status": BannerStatus.RECEIVED, "data": "x"}, TypeError),
+        ({"status": BannerStatus.RECEIVED, "data": b"x", "truncated": 1}, TypeError),
+        ({"status": BannerStatus.ERROR, "error": "refused"}, TypeError),
+        ({"status": BannerStatus.RECEIVED}, ValueError),
+        ({"status": BannerStatus.TIMEOUT, "data": b"x"}, ValueError),
+        ({"status": BannerStatus.NO_DATA, "truncated": True}, ValueError),
+        ({"status": BannerStatus.ERROR}, ValueError),
+        (
+            {"status": BannerStatus.RECEIVED, "data": b"x", "error": ErrorInfo("E", "m")},
+            ValueError,
+        ),
+        ({"status": BannerStatus.SKIPPED, "error": ErrorInfo("E", "m")}, ValueError),
+    ],
+)
+def test_invalid_banner_information_is_refused(kwargs: dict[str, object], error: type) -> None:
+    with pytest.raises(error):
+        BannerInfo(**kwargs)  # type: ignore[arg-type]
+
+
+def test_escape_bytes_is_printable_ascii_for_every_byte_and_reversible() -> None:
+    data = bytes(range(256)) + b"\\x41"
+    text = escape_bytes(data)
+    assert text.isascii()
+    assert all(" " <= char <= "~" for char in text)
+    assert text.encode("ascii").decode("unicode_escape").encode("latin-1") == data
+    assert escape_bytes(b"\x1b[2J\r\n\x00\xff\\") == "\\x1b[2J\\r\\n\\x00\\xff\\\\"
+    assert escape_bytes(b"") == ""
+
+
+def test_escape_bytes_matches_the_reporter_escaping() -> None:
+    from netsentinel.reporter import sanitize_ascii
+
+    data = bytes(range(256))
+    assert escape_bytes(data) == sanitize_ascii(data.decode("latin-1"))
+
+
+def test_scan_result_banner_defaults_to_none_and_keeps_positional_fields() -> None:
+    result = ScanResult("t", "10.0.0.1", 22, ScanStatus.OPEN, 1.0, None, "ssh")
+    assert result.banner is None
+    assert result.service == "ssh"
+    assert [field.name for field in dataclasses.fields(ScanResult)][-2:] == ["service", "banner"]
+
+
+def test_banner_status_of_results_without_banner_information() -> None:
+    assert ScanResult("t", "10.0.0.1", 22, ScanStatus.OPEN).banner_status == "not_requested"
+    for status in (ScanStatus.CLOSED, ScanStatus.FILTERED, ScanStatus.ERROR):
+        assert ScanResult("t", "10.0.0.1", 22, status).banner_status is None
+    assert ScanResult("t", None, None, ScanStatus.UNRESOLVED).banner_status is None
+
+
+def test_to_dict_banner_keys_for_each_case() -> None:
+    open_row = ScanResult("t", "10.0.0.1", 22, ScanStatus.OPEN)
+
+    def banner_keys(result: ScanResult) -> list[object]:
+        data = result.to_dict()
+        return [data[key] for key in list(data)[8:]]
+
+    assert banner_keys(open_row) == ["not_requested", None, None, None, None]
+    received = dataclasses.replace(
+        open_row, banner=BannerInfo(BannerStatus.RECEIVED, b"SSH-2.0-x\x1b\r\n")
+    )
+    assert banner_keys(received) == ["received", "SSH-2.0-x\\x1b\\r\\n", 12, False, None]
+    full = dataclasses.replace(
+        open_row, banner=BannerInfo(BannerStatus.RECEIVED, b"a" * 1024, truncated=True)
+    )
+    assert banner_keys(full) == ["received", "a" * 1024, 1024, True, None]
+    timeout = dataclasses.replace(open_row, banner=BannerInfo(BannerStatus.TIMEOUT))
+    assert banner_keys(timeout) == ["timeout", None, 0, False, None]
+    failed = dataclasses.replace(
+        open_row,
+        banner=BannerInfo(
+            BannerStatus.ERROR, error=ErrorInfo("ConnectionRefusedError", "refused", 111)
+        ),
+    )
+    assert banner_keys(failed) == [
+        "error",
+        None,
+        0,
+        False,
+        {"type": "ConnectionRefusedError", "message": "refused", "errno": 111, "winerror": None},
+    ]
+    closed = ScanResult("t", "10.0.0.1", 23, ScanStatus.CLOSED)
+    assert banner_keys(closed) == [None, None, None, None, None]
+    json.dumps(failed.to_dict(), ensure_ascii=True, allow_nan=False)
+
+
+def test_summary_banner_interrupted_defaults_to_false() -> None:
+    moment = datetime(2026, 1, 1, tzinfo=UTC)
+    summary = ScanSummary(moment, moment, ())
+    assert summary.banner_interrupted is False
+    assert [field.name for field in dataclasses.fields(ScanSummary)][-1] == "banner_interrupted"

@@ -94,3 +94,17 @@ def test_config_is_frozen() -> None:
 def test_check_seconds_message_names_field() -> None:
     with pytest.raises(ConfigError, match="widget"):
         check_seconds(99, name="widget", minimum=0, maximum=1)
+
+
+def test_banner_collection_is_off_by_default_and_must_be_bool() -> None:
+    assert ScanConfig().banner is False
+    assert ScanConfig(banner=True).banner is True
+    for value in ("yes", 1, None):
+        with pytest.raises(ConfigError, match="banner must be a boolean"):
+            ScanConfig(banner=value)  # type: ignore[arg-type]
+
+
+def test_banner_limits() -> None:
+    assert config.BANNER_MAX_BYTES == 1024
+    assert config.BANNER_READ_SECONDS == 2.0
+    assert config.MAX_TOTAL_PROBES == 1024

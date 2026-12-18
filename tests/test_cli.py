@@ -1542,7 +1542,8 @@ def test_valid_posix_path_reaches_the_disk_checks(monkeypatch: pytest.MonkeyPatc
 
 CSV_HEADER = (
     "target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror,"
-    "service,service_basis\n"
+    "service,service_basis,"
+    "banner_status,banner,banner_bytes,banner_truncated,banner_error_type,banner_error_message\n"
 )
 
 
@@ -1600,9 +1601,9 @@ def test_csv_report_on_stdout_lists_closed_ports(
     assert result.err == ""
     assert result.out == (
         CSV_HEADER
-        + "127.0.0.1,127.0.0.1,22,open,250.000,,,,,ssh,port\n"
-        + "127.0.0.1,127.0.0.1,23,closed,250.000,,,,,,\n"
-        + "127.0.0.1,127.0.0.1,81,filtered,250.000,,,,,,\n"
+        + "127.0.0.1,127.0.0.1,22,open,250.000,,,,,ssh,port,not_requested,,,,,\n"
+        + "127.0.0.1,127.0.0.1,23,closed,250.000,,,,,,,,,,,,\n"
+        + "127.0.0.1,127.0.0.1,81,filtered,250.000,,,,,,,,,,,,\n"
     )
     again = _csv_main(
         [*argv[:-1], "--show-closed", argv[-1]], net=net, fake_dns=fake_dns, fixed_now=fixed_now
@@ -1621,7 +1622,7 @@ def test_csv_report_with_unresolved_target_and_error(
     assert lines[0] + "\n" == CSV_HEADER
     assert lines[1].startswith("missing.test,,,unresolved,,")
     assert lines[2] == (
-        '127.0.0.1,127.0.0.1,80,error,250.000,OSError,"\'=cmd|\' /C calc\'!A0, ""x""",5,,,'
+        '127.0.0.1,127.0.0.1,80,error,250.000,OSError,"\'=cmd|\' /C calc\'!A0, ""x""",5,,,,,,,,,'
     )
 
 
@@ -1729,7 +1730,7 @@ def test_csv_negative_elapsed_is_written_unprefixed(
         argv, net=fake_network(), fake_dns=fake_dns, fixed_now=fixed_now, clock=clock
     )
     assert result.code == 0
-    assert result.out == CSV_HEADER + "127.0.0.1,127.0.0.1,22,closed,-250.000,,,,,,\n"
+    assert result.out == CSV_HEADER + "127.0.0.1,127.0.0.1,22,closed,-250.000,,,,,,,,,,,,\n"
     clock = _ListClock(10.0, 9.75)
     argv = ["-p", "22", "--format", "json", "127.0.0.1"]
     data = json.loads(
@@ -1761,7 +1762,9 @@ def test_csv_partial_report_after_ctrl_c(
     assert result.code == 130
     assert result.out == ""
     text = (work_dir / "reports" / "partial.csv").read_text(encoding="ascii")
-    assert text == CSV_HEADER + "127.0.0.1,127.0.0.1,22,open,250.000,,,,,ssh,port\n"  # no metadata
+    assert (
+        text == CSV_HEADER + "127.0.0.1,127.0.0.1,22,open,250.000,,,,,ssh,port,not_requested,,,,,\n"
+    )  # no metadata
 
 
 def test_csv_invalid_partial_report_after_ctrl_c_writes_nothing(
@@ -1838,6 +1841,7 @@ def test_no_new_command_line_options() -> None:
             "-4",
             "-6",
             "--allow-public",
+            "--banner",
             "--format",
             "-o",
             "--output",
@@ -1847,3 +1851,109 @@ def test_no_new_command_line_options() -> None:
             "--verbose",
         ]
     )
+
+
+# --- banner collection (P4.1.2) -------------------------------------------------------
+
+
+def test_banner_option_help_says_nothing_is_sent(run: Callable[..., Run]) -> None:
+    help_text = " ".join(run(["--help"]).out.split())
+    assert "--banner" in help_text
+    assert "nothing is sent" in help_text
+    assert "1024 bytes" in help_text
+    assert "limit of 1024 per run" in help_text
+
+
+def test_banner_text_report_and_start_notice(
+    fake_network: Callable[..., Any], fake_dns: Callable[..., Any], fixed_now: Any
+) -> None:
+    net = fake_network(
+        {("127.0.0.1", 22): None, ("::1", 22): None},
+        replies={("127.0.0.1", 22): [b"SSH-2.0-Test\x1b[2J\r\n"]},
+    )
+    argv = ["-p", "22,23", "--banner", "127.0.0.1", "::1"]
+    result = _csv_main(argv, net=net, fake_dns=fake_dns, fixed_now=fixed_now)
+    assert result.code == 0
+    assert result.err == "netsentinel: collecting banners from 2 open port(s), one at a time\n"
+    lines = result.out.splitlines()
+    assert lines[-3:] == [
+        "Banners (data each service sent after a new connection; not verified):",
+        "  127.0.0.1:22  received  SSH-2.0-Test\\x1b[2J\\r\\n",
+        "  [::1]:22      timeout",
+    ]
+    assert "\x1b" not in result.out
+
+
+def test_banner_json_and_csv_reports(
+    fake_network: Callable[..., Any], fake_dns: Callable[..., Any], fixed_now: Any
+) -> None:
+    net = fake_network({("127.0.0.1", 22): None}, replies={("127.0.0.1", 22): [b"=hi\r\n"]})
+    argv = ["-p", "22,23", "--banner", "--format", "json", "127.0.0.1"]
+    data = json.loads(_csv_main(argv, net=net, fake_dns=fake_dns, fixed_now=fixed_now).out)
+    assert data["schema_version"] == 1
+    first, second = data["results"]
+    assert (first["banner_status"], first["banner"], first["banner_bytes"]) == (
+        "received",
+        "=hi\\r\\n",
+        5,
+    )
+    assert second["banner_status"] is None
+    argv[argv.index("json")] = "csv"
+    text = _csv_main(argv, net=net, fake_dns=fake_dns, fixed_now=fixed_now).out
+    assert text.splitlines()[1] == (
+        "127.0.0.1,127.0.0.1,22,open,250.000,,,,,ssh,port,received,'=hi\\r\\n,5,false,,"
+    )
+
+
+def test_banner_skipped_notice_when_the_connection_limit_is_used_up(
+    fake_network: Callable[..., Any], fake_dns: Callable[..., Any], fixed_now: Any
+) -> None:
+    net = fake_network({("127.0.0.1", 1): None})
+    argv = ["-p", "1-1024", "--rate", "100", "--banner", "--format", "csv", "127.0.0.1"]
+    result = _csv_main(argv, net=net, fake_dns=fake_dns, fixed_now=fixed_now)
+    assert result.code == 0
+    assert result.err == (
+        "netsentinel: banner collection skipped for 1 open port(s): "
+        "the limit of 1024 connections per run was reached\n"
+    )
+    assert (
+        result.out.splitlines()[1] == "127.0.0.1,127.0.0.1,1,open,250.000,,,,,,,skipped,,0,false,,"
+    )
+    assert len(net.sockets) == 1024
+
+
+def test_ctrl_c_during_banner_collection_reports_complete_ports_and_exits_130(
+    fake_network: Callable[..., Any], fake_dns: Callable[..., Any], fixed_now: Any
+) -> None:
+    net = fake_network(
+        {("127.0.0.1", 22): None, ("127.0.0.1", 25): None},
+        replies={("127.0.0.1", 22): [b"SSH-2.0-x\n"], ("127.0.0.1", 25): [KeyboardInterrupt]},
+    )
+    argv = ["-p", "22,23,25", "--banner", "127.0.0.1"]
+    result = _csv_main(argv, net=net, fake_dns=fake_dns, fixed_now=fixed_now)
+    assert result.code == cli.EXIT_INTERRUPTED == 130
+    assert result.err.splitlines()[-1] == (
+        "netsentinel: interrupted during banner collection; the port results are complete; "
+        "reporting partial results"
+    )
+    lines = result.out.splitlines()
+    assert "INTERRUPTED: banner collection did not finish; the port results are complete" in lines
+    assert "INTERRUPTED: partial results; the scan did not finish" not in lines
+    assert lines[-2:] == [
+        "  127.0.0.1:22  received     SSH-2.0-x\\n",
+        "  127.0.0.1:25  interrupted",
+    ]
+    assert "Summary: 2 open, 1 closed, 0 filtered, 0 error, 0 unresolved (3 results)" in lines
+
+
+def test_ctrl_c_during_the_scan_with_banner_keeps_the_original_message(
+    fake_network: Callable[..., Any], fake_dns: Callable[..., Any], fixed_now: Any
+) -> None:
+    net = fake_network({("127.0.0.1", 22): None, ("127.0.0.1", 25): KeyboardInterrupt})
+    argv = ["-p", "22,25", "--banner", "--format", "json", "127.0.0.1"]
+    result = _csv_main(argv, net=net, fake_dns=fake_dns, fixed_now=fixed_now)
+    assert result.code == 130
+    assert result.err == "netsentinel: interrupted; reporting partial results\n"
+    data = json.loads(result.out)
+    assert data["interrupted"] is True
+    assert [r["banner_status"] for r in data["results"]] == ["interrupted"]

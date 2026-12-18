@@ -125,25 +125,59 @@ class FakeDNS:
 
 
 class FakeSocket:
-    """Records how the scanner uses a socket; never touches the network."""
+    """Records how the scanner uses a socket; never touches the network.
+
+    Only ``settimeout``, ``connect``, ``recv`` and closing exist. Using any
+    other socket attribute (``send``, ``sendall``, ``shutdown``,
+    ``setsockopt``, ...) fails the test, so a fake-socket test also proves
+    that nothing was sent.
+    """
 
     def __init__(self, network: "FakeNetwork", family: int, type_: int) -> None:
         self.network = network
         self.family = family
         self.type = type_
         self.timeout: float | None = None
+        self.timeouts: list[float] = []
         self.connected_to: tuple[Any, ...] | None = None
         self.closed = False
+        self.replies: list[Any] = []
+        self.recv_sizes: list[int] = []
+
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"the scanner used socket.{name}")
 
     def settimeout(self, value: float) -> None:
         self.timeout = value
+        self.timeouts.append(value)
 
     def connect(self, address: tuple[Any, ...]) -> None:
         self.connected_to = address
         self.network.connects.append((self.family, address))
         outcome = self.network.outcome_for(address)
+        self.replies = self.network.replies_for(address)
         if outcome is not None:
             raise outcome
+
+    def recv(self, size: int) -> bytes:
+        """Return the next scripted reply (bytes, or an exception to raise).
+
+        A reply longer than ``size`` is split, like a real stream. With no
+        reply left, the read times out.
+        """
+        assert self.connected_to is not None, "recv before connect"
+        assert not self.closed, "recv after close"
+        self.recv_sizes.append(size)
+        self.network.recvs.append(((self.connected_to[0], self.connected_to[1]), size))
+        if not self.replies:
+            raise TimeoutError("timed out")
+        reply = self.replies.pop(0)
+        if isinstance(reply, (type, BaseException)):
+            raise reply
+        if len(reply) > size:
+            self.replies.insert(0, reply[size:])
+            reply = reply[:size]
+        return bytes(reply)
 
     def close(self) -> None:
         self.closed = True
@@ -160,6 +194,11 @@ class FakeNetwork:
 
     An outcome is ``None`` (open), an exception instance or an exception class.
     The default outcome is a refused connection (closed).
+
+    ``replies`` scripts what ``recv`` returns on every connection to an
+    endpoint (see ``FakeSocket.recv``); without a script a read times out.
+    ``later`` gives the outcome of the second and later connections to an
+    endpoint, e.g. a port that closed between the scan and banner reading.
     """
 
     def __init__(
@@ -168,12 +207,17 @@ class FakeNetwork:
         *,
         default: Any = ConnectionRefusedError,
         create_error: BaseException | None = None,
+        replies: dict[tuple[str, int], list[Any]] | None = None,
+        later: dict[tuple[str, int], Any] | None = None,
     ) -> None:
         self.outcomes = dict(outcomes or {})
         self.default = default
         self.create_error = create_error
+        self.replies = dict(replies or {})
+        self.later = dict(later or {})
         self.sockets: list[FakeSocket] = []
         self.connects: list[tuple[int, tuple[Any, ...]]] = []
+        self.recvs: list[tuple[tuple[Any, Any], int]] = []
 
     def __call__(self, family: int, type_: int) -> FakeSocket:
         if self.create_error is not None:
@@ -183,10 +227,16 @@ class FakeNetwork:
         return sock
 
     def outcome_for(self, address: tuple[Any, ...]) -> BaseException | None:
-        outcome = self.outcomes.get((address[0], address[1]), self.default)
+        endpoint = (address[0], address[1])
+        outcome = self.outcomes.get(endpoint, self.default)
+        if endpoint in self.later and self.endpoints.count(endpoint) > 1:
+            outcome = self.later[endpoint]
         if isinstance(outcome, type):
             return outcome()
         return outcome
+
+    def replies_for(self, address: tuple[Any, ...]) -> list[Any]:
+        return list(self.replies.get((address[0], address[1]), []))
 
     @property
     def endpoints(self) -> list[tuple[Any, Any]]:

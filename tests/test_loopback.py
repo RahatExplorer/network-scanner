@@ -26,16 +26,17 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 
 from netsentinel import cli
-from netsentinel.config import DEFAULT_TIMEOUT
-from netsentinel.models import ResolvedAddress, ScanStatus
+from netsentinel.config import BANNER_MAX_BYTES, BANNER_READ_SECONDS, DEFAULT_TIMEOUT, ScanConfig
+from netsentinel.models import BannerInfo, BannerStatus, ResolvedAddress, ScanStatus
 from netsentinel.resolver import resolve_literal
 from netsentinel.scanner import probe_port
+from netsentinel.service import ScanRequest, run_scan
 
 pytestmark = pytest.mark.loopback
 
@@ -299,7 +300,161 @@ def test_csv_on_stdout_uses_the_platform_line_ending_once() -> None:
     assert lines[-1] == b""
     assert lines[0] == (
         b"target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror,"
-        b"service,service_basis"
+        b"service,service_basis,banner_status,banner,banner_bytes,banner_truncated,"
+        b"banner_error_type,banner_error_message"
     )
     assert lines[1].startswith(f"127.0.0.1,127.0.0.1,{closed},closed,".encode("ascii"))
     assert len(lines) == 3
+
+
+# --- banner collection (P4.1.2) -------------------------------------------------------
+
+type _Behaviour = Callable[[socket.socket], bool]
+
+
+class _BannerServer:
+    """A loopback server; every connection runs ``behaviour`` in its own thread.
+
+    If ``behaviour`` returns True, the server then reads everything the client
+    sends until the client closes, and records it in ``received``: proof of
+    what the client transmitted. The scan's own probe connects too, so each
+    port sees two connections (the probe, then the banner read).
+    """
+
+    def __init__(self, family: int, behaviour: _Behaviour) -> None:
+        self.listener = _bound_socket(family, listen=True)
+        self.port: int = self.listener.getsockname()[1]
+        self.behaviour = behaviour
+        self.received: list[bytes] = []
+        self.lock = threading.Lock()
+        self.threads: list[threading.Thread] = []
+        self.acceptor = threading.Thread(target=self._accept, daemon=True)
+        self.acceptor.start()
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return  # the listener was closed
+            thread = threading.Thread(target=self._handle, args=(conn,), daemon=True)
+            self.threads.append(thread)
+            thread.start()
+
+    def _handle(self, conn: socket.socket) -> None:
+        with conn:
+            conn.settimeout(15)
+            try:
+                if not self.behaviour(conn):
+                    return
+            except OSError:
+                return
+            data = b""
+            # A client that closes with unread data resets the connection;
+            # whatever arrived before the reset is still recorded.
+            with contextlib.suppress(OSError):
+                while chunk := conn.recv(4096):
+                    data += chunk
+            with self.lock:
+                self.received.append(data)
+
+    def close(self) -> None:
+        self.listener.close()
+        self.acceptor.join(10)
+        for thread in self.threads:
+            thread.join(15)
+
+
+@contextlib.contextmanager
+def _banner_server(family: int, behaviour: _Behaviour) -> Iterator[_BannerServer]:
+    server = _BannerServer(family, behaviour)
+    try:
+        yield server
+    finally:
+        server.close()
+
+
+def _scan_banner(family: int, port: int) -> BannerInfo | None:
+    request = ScanRequest((LOOPBACKS[family],), (port,), ScanConfig(timeout=5, banner=True))
+    (result,) = run_scan(request).results
+    assert result.status is ScanStatus.OPEN
+    return result.banner
+
+
+def _send(data: bytes) -> _Behaviour:
+    def behaviour(conn: socket.socket) -> bool:
+        with contextlib.suppress(OSError):  # the probe may already have closed
+            conn.sendall(data)
+        return True
+
+    return behaviour
+
+
+@P
+def test_banner_line_is_read_exactly_and_nothing_is_sent(family: int) -> None:
+    with _banner_server(family, _send(b"SSH-2.0-NetSentinelTest\r\nextra line\r\n")) as server:
+        banner = _scan_banner(family, server.port)
+    assert banner == BannerInfo(BannerStatus.RECEIVED, b"SSH-2.0-NetSentinelTest\r\n")
+    assert server.received  # at least the banner connection was read to its end
+    assert set(server.received) == {b""}  # the client never sent a single byte
+
+
+def test_silent_service_times_out_after_the_read_window() -> None:
+    with _banner_server(socket.AF_INET, lambda _conn: True) as server:
+        started = time.monotonic()
+        banner = _scan_banner(socket.AF_INET, server.port)
+        elapsed = time.monotonic() - started
+    assert banner == BannerInfo(BannerStatus.TIMEOUT)
+    assert BANNER_READ_SECONDS - 0.2 <= elapsed < BANNER_READ_SECONDS + 3.0
+    assert set(server.received) == {b""}
+
+
+def test_service_closing_at_once_is_no_data() -> None:
+    with _banner_server(socket.AF_INET, lambda _conn: False) as server:
+        banner = _scan_banner(socket.AF_INET, server.port)
+    assert banner == BannerInfo(BannerStatus.NO_DATA)
+
+
+def test_endless_service_is_cut_at_the_byte_limit() -> None:
+    with _banner_server(socket.AF_INET, _send(b"z" * 5000)) as server:
+        banner = _scan_banner(socket.AF_INET, server.port)
+    assert banner == BannerInfo(BannerStatus.RECEIVED, b"z" * BANNER_MAX_BYTES, truncated=True)
+    assert set(server.received) == {b""}
+
+
+def test_slow_drip_service_is_stopped_by_the_total_deadline() -> None:
+    def drip(conn: socket.socket) -> bool:
+        for _ in range(12):
+            try:
+                conn.sendall(b"d")
+            except OSError:
+                return False
+            time.sleep(0.5)
+        return True
+
+    with _banner_server(socket.AF_INET, drip) as server:
+        started = time.monotonic()
+        banner = _scan_banner(socket.AF_INET, server.port)
+        elapsed = time.monotonic() - started
+    assert banner is not None
+    assert banner.status is BannerStatus.RECEIVED
+    assert 1 <= len(banner.data) <= 6
+    assert set(banner.data) == {ord("d")}
+    assert banner.truncated is False
+    assert elapsed < BANNER_READ_SECONDS + 3.0
+
+
+def test_cli_banner_end_to_end_over_loopback() -> None:
+    with _banner_server(socket.AF_INET, _send(b"220 loopback ready\r\n")) as server:
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["-p", str(server.port), "--banner", "--format", "json", "127.0.0.1"]
+        code = cli.main(argv, stdout=out, stderr=err)
+    assert code == 0
+    assert err.getvalue() == "netsentinel: collecting banners from 1 open port(s), one at a time\n"
+    (result,) = json.loads(out.getvalue())["results"]
+    assert (result["status"], result["banner_status"], result["banner"]) == (
+        "open",
+        "received",
+        "220 loopback ready\\r\\n",
+    )
+    assert set(server.received) == {b""}

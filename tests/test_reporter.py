@@ -14,12 +14,24 @@ import pytest
 
 from netsentinel import __version__
 from netsentinel.errors import ReportError
-from netsentinel.models import ErrorInfo, ScanResult, ScanStatus, ScanSummary
+from netsentinel.models import (
+    BannerInfo,
+    BannerStatus,
+    ErrorInfo,
+    ScanResult,
+    ScanStatus,
+    ScanSummary,
+)
 from netsentinel.reporter import (
+    BANNER_CUT_NOTE,
+    BANNER_HEADING,
+    BANNER_INTERRUPTED_LINE,
     CSV_COLUMNS,
     FORMATS,
+    INTERRUPTED_LINE,
     SCHEMA_VERSION,
     SERVICE_NOTE,
+    TEXT_BANNER_LIMIT,
     format_csv,
     format_json,
     format_text,
@@ -257,7 +269,12 @@ def _json_snapshot() -> str:
             f'      "elapsed_ms": {value(elapsed)},\n'
             f'      "error": {error_text},\n'
             f'      "service": {value(service)},\n'
-            f'      "service_basis": {value(None if service is None else "port")}\n'
+            f'      "service_basis": {value(None if service is None else "port")},\n'
+            f'      "banner_status": {value("not_requested" if status == "open" else None)},\n'
+            '      "banner": null,\n'
+            '      "banner_bytes": null,\n'
+            '      "banner_truncated": null,\n'
+            '      "banner_error": null\n'
             "    }"
         )
     return (
@@ -296,7 +313,8 @@ def test_json_output_is_unchanged() -> None:
 
 HEADER = (
     "target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror,"
-    "service,service_basis\n"
+    "service,service_basis,"
+    "banner_status,banner,banner_bytes,banner_truncated,banner_error_type,banner_error_message\n"
 )
 TEXT_COLUMNS = ("target", "address", "error_type", "error_message")
 ELAPSED_RE = re.compile(r"\A-?[0-9]+\.[0-9]{3}\Z")
@@ -315,11 +333,12 @@ def test_csv_is_a_supported_format() -> None:
 def test_csv_sample_exact_output() -> None:
     assert format_csv(SAMPLE) == (
         HEADER
-        + "localhost,127.0.0.1,22,open,1.500,,,,,ssh,port\n"
-        + "localhost,127.0.0.1,23,closed,0.400,,,,,,\n"
-        + "localhost,::1,22,filtered,2000.000,,,,,,\n"
-        + "localhost,::1,23,error,0.200,OSError,No route to host,113,10065,,\n"
-        + "missing.test,,,unresolved,,ResolutionError,could not resolve missing.test,,,,\n"
+        + "localhost,127.0.0.1,22,open,1.500,,,,,ssh,port,not_requested,,,,,\n"
+        + "localhost,127.0.0.1,23,closed,0.400,,,,,,,,,,,,\n"
+        + "localhost,::1,22,filtered,2000.000,,,,,,,,,,,,\n"
+        + "localhost,::1,23,error,0.200,OSError,No route to host,113,10065,,,,,,,,\n"
+        + "missing.test,,,unresolved,,ResolutionError,could not resolve missing.test,,,,"
+        + ",,,,,,\n"
     )
 
 
@@ -494,10 +513,10 @@ def test_csv_status_column_is_plain() -> None:
 
 def test_csv_empty_text_and_missing_values_are_empty_cells() -> None:
     result = ScanResult("", None, None, ScanStatus.UNRESOLVED)
-    assert format_csv(_summary(result)) == HEADER + ",,,unresolved,,,,,,,\n"
+    assert format_csv(_summary(result)) == HEADER + ",,,unresolved,,,,,,,,,,,,,\n"
     error = ErrorInfo("", "")
     result = ScanResult("t", None, None, ScanStatus.UNRESOLVED, None, error)
-    assert format_csv(_summary(result)) == HEADER + "t,,,unresolved,,,,,,,\n"
+    assert format_csv(_summary(result)) == HEADER + "t,,,unresolved,,,,,,,,,,,,,\n"
 
 
 # --- CSV: numeric columns ------------------------------------------------------------
@@ -688,18 +707,19 @@ ORIGINAL_TOP_LEVEL_KEYS = [
     "results",
 ]
 UNNAMED = _summary(*(dataclasses.replace(result, service=None) for result in SAMPLE.results))
+BANNER_KEYS = ["banner_status", "banner", "banner_bytes", "banner_truncated", "banner_error"]
 
 
 def test_csv_keeps_the_original_nine_columns_and_appends_service_columns() -> None:
     assert CSV_COLUMNS[:9] == ORIGINAL_CSV_COLUMNS
-    assert CSV_COLUMNS[9:] == ("service", "service_basis")
+    assert CSV_COLUMNS[9:11] == ("service", "service_basis")
 
 
 def test_csv_original_cells_do_not_depend_on_the_service() -> None:
     named, unnamed = _rows(format_csv(SAMPLE)), _rows(format_csv(UNNAMED))
     assert [row[:9] for row in named] == [row[:9] for row in unnamed]
-    assert [row[9:] for row in named[1:]] == [["ssh", "port"]] + [["", ""]] * 4
-    assert [row[9:] for row in unnamed[1:]] == [["", ""]] * 5
+    assert [row[9:11] for row in named[1:]] == [["ssh", "port"]] + [["", ""]] * 4
+    assert [row[9:11] for row in unnamed[1:]] == [["", ""]] * 5
 
 
 def test_json_keeps_original_keys_in_order_and_appends_service_keys() -> None:
@@ -707,7 +727,7 @@ def test_json_keeps_original_keys_in_order_and_appends_service_keys() -> None:
     assert list(data) == ORIGINAL_TOP_LEVEL_KEYS
     assert data["schema_version"] == 1
     for result in data["results"]:  # type: ignore[attr-defined]
-        assert list(result) == [*ORIGINAL_RESULT_KEYS, "service", "service_basis"]
+        assert list(result) == [*ORIGINAL_RESULT_KEYS, "service", "service_basis", *BANNER_KEYS]
     first = data["results"][0]  # type: ignore[index]
     assert (first["service"], first["service_basis"]) == ("ssh", "port")
     for result in data["results"][1:]:  # type: ignore[index]
@@ -765,7 +785,7 @@ def test_text_service_names_from_library_callers_are_sanitized() -> None:
 )
 def test_csv_service_cell_is_sanitized_and_guarded(service: str, cell: str) -> None:
     rows = _rows(format_csv(_summary(ScanResult("t", "::1", 22, ScanStatus.OPEN, service=service))))
-    assert rows[1][9:] == [cell, "port"]
+    assert rows[1][9:11] == [cell, "port"]
 
 
 @pytest.mark.parametrize("service", [b"ssh", 22, ["ssh"]])
@@ -778,3 +798,244 @@ def test_csv_service_must_be_text(service: Any) -> None:
 def test_reports_with_service_names_are_ascii() -> None:
     for fmt in FORMATS:
         assert render(SAMPLE, fmt, show_closed=True).isascii()
+
+
+# --- banners (P4.1.2) ----------------------------------------------------------------
+
+BANNER_CSV_COLUMNS = (
+    "banner_status",
+    "banner",
+    "banner_bytes",
+    "banner_truncated",
+    "banner_error_type",
+    "banner_error_message",
+)
+REFUSED = ErrorInfo("ConnectionRefusedError", "Connection refused", 111, 10061)
+
+
+def _open(port: int, banner: BannerInfo | None, address: str = "127.0.0.1") -> ScanResult:
+    return ScanResult("localhost", address, port, ScanStatus.OPEN, 1.0, banner=banner)
+
+
+BANNERS = _summary(
+    _open(21, BannerInfo(BannerStatus.RECEIVED, b"220 ready\r\n")),
+    _open(22, BannerInfo(BannerStatus.RECEIVED, b"x" * 1024, truncated=True), "::1"),
+    _open(25, BannerInfo(BannerStatus.NO_DATA)),
+    _open(80, BannerInfo(BannerStatus.TIMEOUT)),
+    _open(110, BannerInfo(BannerStatus.ERROR, error=REFUSED)),
+    _open(143, BannerInfo(BannerStatus.SKIPPED)),
+    _open(993, BannerInfo(BannerStatus.INTERRUPTED)),
+    ScanResult("localhost", "127.0.0.1", 23, ScanStatus.CLOSED, 1.0),
+)
+
+
+def test_csv_keeps_service_columns_and_appends_banner_columns() -> None:
+    assert CSV_COLUMNS[:9] == ORIGINAL_CSV_COLUMNS
+    assert CSV_COLUMNS[9:11] == ("service", "service_basis")
+    assert CSV_COLUMNS[11:] == BANNER_CSV_COLUMNS
+
+
+def test_csv_banner_cells_for_each_status() -> None:
+    rows = _rows(format_csv(BANNERS))
+    assert [row[11:] for row in rows[1:]] == [
+        ["received", "220 ready\\r\\n", "11", "false", "", ""],
+        ["received", "x" * 1024, "1024", "true", "", ""],
+        ["no_data", "", "0", "false", "", ""],
+        ["timeout", "", "0", "false", "", ""],
+        ["error", "", "0", "false", "ConnectionRefusedError", "Connection refused"],
+        ["skipped", "", "0", "false", "", ""],
+        ["interrupted", "", "0", "false", "", ""],
+        ["", "", "", "", "", ""],
+    ]
+    # errno and winerror of a banner error are JSON-only.
+    assert all("111" not in row[11:] and "10061" not in row[11:] for row in rows)
+
+
+def test_csv_original_and_service_cells_do_not_depend_on_banners() -> None:
+    plain = _summary(*(dataclasses.replace(r, banner=None) for r in BANNERS.results))
+    assert [row[:11] for row in _rows(format_csv(BANNERS))] == [
+        row[:11] for row in _rows(format_csv(plain))
+    ]
+    assert [row[11] for row in _rows(format_csv(plain))[1:]] == ["not_requested"] * 7 + [""]
+
+
+@pytest.mark.parametrize(
+    ("data", "cell"),
+    [
+        (b"=cmd|' /C calc'!A0\n", "'=cmd|' /C calc'!A0\\n"),
+        (b"+1\n", "'+1\\n"),
+        (b"-1\n", "'-1\\n"),
+        (b"@SUM(A1)\n", "'@SUM(A1)\\n"),
+        (b"  =1\n", "'  =1\\n"),
+        (b"\t=1\n", "\\t=1\\n"),  # an escaped tab cannot start a formula
+        (b"\x1b[2J\r\x00\xff\\\n", "\\x1b[2J\\r\\x00\\xff\\\\\\n"),
+        (b'a,"b"\n', 'a,"b"\\n'),
+    ],
+)
+def test_csv_banner_cell_is_escaped_and_guarded(data: bytes, cell: str) -> None:
+    result = _open(80, BannerInfo(BannerStatus.RECEIVED, data))
+    text = format_csv(_summary(result))
+    assert text.isascii()
+    assert _rows(text)[1][12] == cell
+    assert len(_rows(text)) == 2
+
+
+def _corrupt(banner: BannerInfo, field: str, value: object) -> BannerInfo:
+    object.__setattr__(banner, field, value)
+    return banner
+
+
+@pytest.mark.parametrize(
+    ("banner", "message"),
+    [
+        ("220 ready", "banner is not banner information"),
+        (
+            _corrupt(BannerInfo(BannerStatus.TIMEOUT), "status", "timeout"),
+            "banner_status is not a banner status",
+        ),
+        (
+            _corrupt(BannerInfo(BannerStatus.RECEIVED, b"x"), "data", "x"),
+            "banner is not bytes",
+        ),
+        (
+            _corrupt(BannerInfo(BannerStatus.TIMEOUT), "truncated", 0),
+            "banner_truncated is not true or false",
+        ),
+        (
+            _corrupt(BannerInfo(BannerStatus.ERROR, error=REFUSED), "error", "refused"),
+            "banner_error is not error information",
+        ),
+    ],
+)
+def test_csv_refuses_malformed_banner_information(banner: Any, message: str) -> None:
+    with pytest.raises(ReportError, match=f"cannot write CSV report: {message}"):
+        format_csv(_summary(_open(80, banner)))
+
+
+def test_json_banner_keys_follow_the_existing_keys() -> None:
+    data = to_json_obj(BANNERS)
+    assert list(data) == ORIGINAL_TOP_LEVEL_KEYS
+    results = data["results"]
+    assert isinstance(results, list)
+    for result in results:
+        assert list(result) == [*ORIGINAL_RESULT_KEYS, "service", "service_basis", *BANNER_KEYS]
+    assert [r["banner_status"] for r in results] == [
+        "received",
+        "received",
+        "no_data",
+        "timeout",
+        "error",
+        "skipped",
+        "interrupted",
+        None,
+    ]
+    assert results[0]["banner"] == "220 ready\\r\\n"
+    assert (results[1]["banner_bytes"], results[1]["banner_truncated"]) == (1024, True)
+    assert results[4]["banner_error"] == {
+        "type": "ConnectionRefusedError",
+        "message": "Connection refused",
+        "errno": 111,
+        "winerror": 10061,
+    }
+
+
+def test_json_banner_text_is_escaped_ascii_and_recovers_the_exact_bytes() -> None:
+    data = b"\x1b]0;owned\x07\r\x00\xe9\\\n"
+    text = format_json(_summary(_open(80, BannerInfo(BannerStatus.RECEIVED, data))))
+    assert text.isascii()
+    assert "\\u001b" not in text  # no raw control character even after JSON decoding
+    banner = json.loads(text)["results"][0]["banner"]
+    assert all(" " <= char <= "~" for char in banner)
+    assert banner.encode("ascii").decode("unicode_escape").encode("latin-1") == data
+
+
+def test_json_original_values_do_not_depend_on_banners() -> None:
+    plain = _summary(*(dataclasses.replace(r, banner=None) for r in BANNERS.results))
+
+    def without_banner(summary: ScanSummary) -> list[dict[str, object]]:
+        return [
+            {key: value for key, value in item.items() if not key.startswith("banner")}
+            for item in to_json_obj(summary)["results"]  # type: ignore[attr-defined]
+        ]
+
+    assert without_banner(BANNERS) == without_banner(plain)
+
+
+def test_json_banner_interruption_adds_no_top_level_key() -> None:
+    summary = ScanSummary(START, END, BANNERS.results, interrupted=True, banner_interrupted=True)
+    data = to_json_obj(summary)
+    assert list(data) == ORIGINAL_TOP_LEVEL_KEYS
+    assert data["interrupted"] is True
+
+
+def test_text_banner_section() -> None:
+    lines = format_text(BANNERS).splitlines()
+    start = lines.index(BANNER_HEADING)
+    assert lines[start - 1] == ""
+    assert lines[start + 1 :] == [
+        "  127.0.0.1:21   received     220 ready\\r\\n",
+        "  [::1]:22       received     " + "x" * TEXT_BANNER_LIMIT + "...",
+        "  127.0.0.1:25   no_data",
+        "  127.0.0.1:80   timeout",
+        "  127.0.0.1:110  error",
+        "  127.0.0.1:143  skipped",
+        "  127.0.0.1:993  interrupted",
+        BANNER_CUT_NOTE,
+    ]
+    assert "not verified" in BANNER_HEADING
+    assert "JSON and CSV" in BANNER_CUT_NOTE
+
+
+def test_text_without_banners_has_no_banner_section() -> None:
+    plain = _summary(*(dataclasses.replace(r, banner=None) for r in BANNERS.results))
+    text = format_text(plain)
+    assert BANNER_HEADING not in text
+    assert format_text(SAMPLE) == TEXT_SNAPSHOT
+    # The table itself is the same with or without banners.
+    assert format_text(BANNERS).startswith(text.rstrip("\n"))
+
+
+def test_text_banner_cut_never_splits_an_escape() -> None:
+    data = b"a" * (TEXT_BANNER_LIMIT - 1) + b"\x1b[31m\n"
+    lines = format_text(_summary(_open(80, BannerInfo(BannerStatus.RECEIVED, data)))).splitlines()
+    assert lines[-2].endswith("a\\x1b...")
+    assert lines[-1] == BANNER_CUT_NOTE
+    exact = b"b" * TEXT_BANNER_LIMIT
+    text = format_text(_summary(_open(80, BannerInfo(BannerStatus.RECEIVED, exact))))
+    assert text.splitlines()[-1].endswith("b" * TEXT_BANNER_LIMIT)
+    assert BANNER_CUT_NOTE not in text
+
+
+def test_text_hostile_banner_cannot_reach_the_terminal() -> None:
+    data = b"\x1b[2J\x1b]0;title\x07\rFAKE row\x08\x7f\x9b\xe2\x80\xae\n"
+    text = format_text(_summary(_open(80, BannerInfo(BannerStatus.RECEIVED, data))))
+    assert text.isascii()
+    assert all(" " <= char <= "~" for line in text.splitlines() for char in line)
+    assert "\\x1b[2J\\x1b]0;title\\x07\\rFAKE row\\x08\\x7f\\x9b\\xe2\\x80\\xae\\n" in text
+
+
+def test_text_banner_section_shows_only_rows_with_banner_information() -> None:
+    summary = _summary(
+        _open(21, None),
+        _open(22, BannerInfo(BannerStatus.TIMEOUT)),
+        ScanResult("missing.test", None, None, ScanStatus.UNRESOLVED),
+    )
+    lines = format_text(summary).splitlines()
+    assert lines[lines.index(BANNER_HEADING) + 1 :] == ["  127.0.0.1:22  timeout"]
+
+
+def test_text_interruption_lines() -> None:
+    scan = ScanSummary(START, END, SAMPLE.results, interrupted=True)
+    banner = ScanSummary(START, END, BANNERS.results, interrupted=True, banner_interrupted=True)
+    assert INTERRUPTED_LINE in format_text(scan).splitlines()
+    assert BANNER_INTERRUPTED_LINE in format_text(banner).splitlines()
+    assert INTERRUPTED_LINE not in format_text(banner)
+    assert INTERRUPTED_LINE == "INTERRUPTED: partial results; the scan did not finish"
+    assert "port results are complete" in BANNER_INTERRUPTED_LINE
+
+
+def test_reports_with_banners_are_ascii() -> None:
+    hostile = _summary(_open(80, BannerInfo(BannerStatus.RECEIVED, bytes(range(256)))))
+    for summary in (BANNERS, hostile):
+        for fmt in FORMATS:
+            assert render(summary, fmt, show_closed=True).isascii()

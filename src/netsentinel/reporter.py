@@ -7,6 +7,12 @@ Windows code page or when redirected.
 A CSV report is rendered completely, every value checked, before anything is
 returned: a value that cannot be written safely raises ``ReportError`` and no
 partial report exists.
+
+Banners are untrusted bytes from the network. Every format shows them only
+through the same escaping (``models.escape_bytes``): printable ASCII stays,
+``\\`` is doubled and every other byte becomes an escape such as ``\\x1b``,
+``\\r`` or ``\\n``, so no control character from a banner reaches a terminal,
+a JSON consumer or a spreadsheet. CSV cells also get the formula guard.
 """
 
 import csv
@@ -19,10 +25,13 @@ from netsentinel import __version__
 from netsentinel.errors import ReportError
 from netsentinel.models import (
     SERVICE_BASIS_PORT,
+    BannerInfo,
+    BannerStatus,
     ErrorInfo,
     ScanResult,
     ScanStatus,
     ScanSummary,
+    escape_bytes,
 )
 
 SCHEMA_VERSION = 1
@@ -40,6 +49,12 @@ CSV_COLUMNS = (
     "winerror",
     "service",
     "service_basis",
+    "banner_status",
+    "banner",
+    "banner_bytes",
+    "banner_truncated",
+    "banner_error_type",
+    "banner_error_message",
 )
 # A text cell whose first character (after leading spaces) is one of these
 # could be read as a formula by a spreadsheet. Tab, CR and LF cannot survive
@@ -53,6 +68,18 @@ _HEADERS = ("TARGET", "ADDRESS", "PORT", "STATUS", "SERVICE", "DETAIL")
 SERVICE_NOTE = (
     "Service names are inferred from the port number only; "
     "the application on the port was not verified."
+)
+
+INTERRUPTED_LINE = "INTERRUPTED: partial results; the scan did not finish"
+BANNER_INTERRUPTED_LINE = (
+    "INTERRUPTED: banner collection did not finish; the port results are complete"
+)
+BANNER_HEADING = "Banners (data each service sent after a new connection; not verified):"
+# The text report shows at most this many bytes of each banner.
+TEXT_BANNER_LIMIT = 100
+BANNER_CUT_NOTE = (
+    f"Banners longer than {TEXT_BANNER_LIMIT} bytes are shortened here; "
+    "the JSON and CSV reports have them in full."
 )
 
 
@@ -108,7 +135,7 @@ def format_text(summary: ScanSummary, *, show_closed: bool = False) -> str:
         f"Finished: {summary.finished_at.isoformat()}",
     ]
     if summary.interrupted:
-        lines.append("INTERRUPTED: partial results; the scan did not finish")
+        lines.append(BANNER_INTERRUPTED_LINE if summary.banner_interrupted else INTERRUPTED_LINE)
     lines.append("")
     if rows:
         widths = [
@@ -137,7 +164,40 @@ def format_text(summary: ScanSummary, *, show_closed: bool = False) -> str:
         lines.append(f"Not shown: {hidden} closed (use --show-closed to list them)")
     if any(result.service is not None for result in shown):
         lines.append(SERVICE_NOTE)
+    lines.extend(_banner_lines(shown))
     return "\n".join(lines) + "\n"
+
+
+def _endpoint(result: ScanResult) -> str:
+    address = sanitize_ascii(result.address or "-")
+    port = "-" if result.port is None else str(result.port)
+    return f"[{address}]:{port}" if ":" in address else f"{address}:{port}"
+
+
+def _banner_lines(shown: list[ScanResult]) -> list[str]:
+    """The text report's banner section, or nothing if no result has one."""
+    rows: list[tuple[str, str, str]] = []
+    shortened = False
+    for result in shown:
+        banner = result.banner
+        if banner is None:
+            continue
+        text = escape_bytes(banner.data[:TEXT_BANNER_LIMIT])
+        if len(banner.data) > TEXT_BANNER_LIMIT:
+            text += "..."
+            shortened = True
+        rows.append((_endpoint(result), banner.status.value, text))
+    if not rows:
+        return []
+    widths = [max(len(row[column]) for row in rows) for column in range(2)]
+    lines = ["", BANNER_HEADING]
+    lines.extend(
+        f"  {endpoint.ljust(widths[0])}  {status.ljust(widths[1])}  {text}".rstrip()
+        for endpoint, status, text in rows
+    )
+    if shortened:
+        lines.append(BANNER_CUT_NOTE)
+    return lines
 
 
 def to_json_obj(summary: ScanSummary) -> dict[str, object]:
@@ -214,6 +274,33 @@ def _csv_elapsed(value: object) -> str:
     return f"{number:.3f}"
 
 
+def _csv_banner(result: ScanResult) -> tuple[str, ...]:
+    """The six banner cells of one row."""
+    banner = result.banner
+    if banner is None:
+        status = result.banner_status  # "not_requested" for OPEN, else None
+        return ("" if status is None else _csv_text(status, "banner_status"), "", "", "", "", "")
+    if type(banner) is not BannerInfo:
+        raise _csv_error("banner", "is not banner information")
+    if type(banner.status) is not BannerStatus:
+        raise _csv_error("banner_status", "is not a banner status")
+    if type(banner.data) is not bytes:
+        raise _csv_error("banner", "is not bytes")
+    if type(banner.truncated) is not bool:
+        raise _csv_error("banner_truncated", "is not true or false")
+    error = banner.error
+    if error is not None and type(error) is not ErrorInfo:
+        raise _csv_error("banner_error", "is not error information")
+    return (
+        _csv_text(banner.status.value, "banner_status"),
+        "" if not banner.data else _guard_formula(escape_bytes(banner.data)),
+        _csv_int(len(banner.data), "banner_bytes"),
+        "true" if banner.truncated else "false",
+        "" if error is None else _csv_text(error.type_name, "banner_error_type"),
+        "" if error is None else _csv_text(error.message, "banner_error_message"),
+    )
+
+
 def _csv_row(result: object) -> tuple[str, ...]:
     if type(result) is not ScanResult:
         raise _csv_error("result", "is not a scan result")
@@ -234,6 +321,7 @@ def _csv_row(result: object) -> tuple[str, ...]:
         "" if error is None else _csv_int(error.winerror, "winerror"),
         _csv_text(result.service, "service", optional=True),
         "" if result.service is None else SERVICE_BASIS_PORT,
+        *_csv_banner(result),
     )
 
 

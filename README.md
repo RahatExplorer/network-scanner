@@ -16,9 +16,12 @@ A Python TCP network scanner built for learning cybersecurity fundamentals.
 NetSentinel is a TCP connect scanner: it reports whether each port accepted
 a connection, and names the service conventionally used on each open port's
 number (see [Service names](#service-names)). That name is an inference from
-the port number, not a confirmation of the application. NetSentinel does not
-read banners, probe application protocols or discover hosts. It is not
-published on PyPI; install it from a checkout of this repository.
+the port number, not a confirmation of the application. With `--banner` it
+also collects the banner each open port sends on its own after a new
+connection (see [Banner collection](#banner-collection)); it never sends
+anything to the port. NetSentinel does not identify products or versions,
+probe application protocols or discover hosts. It is not published on PyPI;
+install it from a checkout of this repository.
 
 ## Responsible use
 
@@ -96,8 +99,8 @@ PYTHONPATH=src python3 -m netsentinel --help
 ```text
 netsentinel [-h] [--version] -p PORTS [--timeout SEC]
             [--dns-timeout SEC] [--rate N] [--workers N] [-4 | -6]
-            [--allow-public] [--format {text,json,csv}] [-o FILE] [--force]
-            [--show-closed] [-v] TARGET [TARGET ...]
+            [--allow-public] [--banner] [--format {text,json,csv}]
+            [-o FILE] [--force] [--show-closed] [-v] TARGET [TARGET ...]
 ```
 
 - `-p/--ports` is required: `80`, `22,80,443` or `1-1024`. At most 1,024
@@ -172,12 +175,14 @@ netsentinel [-h] [--version] -p PORTS [--timeout SEC]
   Ctrl+C does not cut this short. The report then lists every completed
   probe in order and may have gaps where a probe did not finish; an
   unresolved-name row is kept only if every probe before it completed.
+- `--banner` collects the banner of each open port after the scan; see
+  [Banner collection](#banner-collection). It is off by default.
 - `--format` is `text` (default), `json` or `csv`. The text report hides
   closed ports unless `--show-closed` is given; JSON and CSV always list
   every result and ignore `--show-closed`.
 - JSON reports have `"schema_version": 1`. Within version 1, new keys may be
-  added (as `service` and `service_basis` were); existing keys keep their
-  names, order, types and meaning. A change that removes, renames or
+  added (as `service`, `service_basis` and the `banner_*` keys were);
+  existing keys keep their names, order, types and meaning. A change that removes, renames or
   redefines a key would increase the version.
 
 ### CSV reports
@@ -186,12 +191,14 @@ netsentinel [-h] [--version] -p PORTS [--timeout SEC]
 order, with these columns:
 
 ```text
-target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror,service,service_basis
+target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror,service,service_basis,banner_status,banner,banner_bytes,banner_truncated,banner_error_type,banner_error_message
 ```
 
 The first nine columns are unchanged from earlier versions, in the same
-order; `service` and `service_basis` were added at the end (see
-[Service names](#service-names)).
+order. `service` and `service_basis` were added after them (see
+[Service names](#service-names)), then the six `banner_*` columns (see
+[Banner collection](#banner-collection)). New columns are only ever added
+at the end.
 
 - The header is always written, even when there are no results. There are
   no metadata rows: start and finish times and the "interrupted" flag are
@@ -208,7 +215,9 @@ order; `service` and `service_basis` were added at the end (see
   and can differ slightly from the JSON report. Numeric cells are never
   prefixed with `'`.
 - Text cells (`target`, `address`, `status`, `error_type`,
-  `error_message`, `service`, `service_basis`) are made ASCII first, exactly like the text report:
+  `error_message`, `service`, `service_basis`, `banner_status`, `banner`,
+  `banner_error_type`, `banner_error_message`) are made ASCII first,
+  exactly like the text report:
   control, non-ASCII and invisible characters become backslash escapes
   (`\u00a0`, `\n`), and `\` itself becomes `\\`. Then, if a cell would
   start with `=`, `+`, `-` or `@` (after any leading spaces), a `'` is added
@@ -253,9 +262,98 @@ port gives the same name on every system. Each port has one name.
   (`"port"` when there is a name, otherwise `null`). CSV has the same two
   columns, empty when there is no name.
 
-Confirming the actual application (for example by reading the banner a
-server sends) is not implemented yet; optional, passive banner reading is
-planned for a later part of Phase 4.1.
+`--banner` (below) can show what a service says about itself, but it does
+not change the service name: names always come from the port number.
+
+### Banner collection
+
+With `--banner`, after the scan has finished, NetSentinel opens **one new
+TCP connection** to each `open` port and reads whatever the service sends on
+its own, such as `SSH-2.0-OpenSSH_9.6` or `220 mail.example ESMTP`. It is off
+by default.
+
+- **Nothing is sent.** No request, no protocol greeting and no TLS
+  handshake: the connection only reads. Services that wait for the client
+  to speak first (HTTP, HTTPS and most TLS services) therefore send nothing
+  and are reported as `timeout`.
+- **It is still an active network interaction.** Each open port receives a
+  second, real connection. Services, firewalls and intrusion-detection
+  systems may log it; an SSH server, for example, may log a connection that
+  sent no identification, and tools such as fail2ban can block the scanning
+  host after repeated attempts. Only use it on systems you are authorized to
+  test.
+- **Reports may contain sensitive information.** Banners can reveal host
+  names, software versions and other internal details; treat report files
+  accordingly.
+- **Bounded reading.** Reading stops at the first line feed (kept, with
+  everything before it, including a `\r`), after 1,024 bytes, when the
+  service closes the connection, or 2 seconds after connecting, whichever
+  comes first. The 2 seconds is one deadline for the whole read, so a
+  service that sends a byte now and then cannot keep it going. The
+  connection itself uses `--timeout`.
+- **Only planned addresses.** Banner connections go only to the resolved
+  addresses the scan already checked against the safety policy; nothing is
+  resolved again.
+- **Same limits.** Banner connections are created through the same rate
+  limiter as the probes (`--rate` continues without a gap or a burst) and
+  run **one at a time**, whatever `--workers` says. They count toward the
+  same limit of 1,024 connections per run: a scan of `N` probes leaves
+  `1024 - N` banner connections. Open ports beyond that are marked
+  `skipped`, and a notice on stderr says how many. A scan that already
+  uses all 1,024 probes collects no banners.
+- **Time.** Each open port can take up to `--timeout` plus 2 seconds. With
+  many open ports this adds up (for example 50 open ports at the defaults
+  could take up to about 4 minutes); a notice on stderr says how many ports
+  will be read.
+- **Port states never change.** A port that closed between the scan and its
+  banner connection stays `open`, with banner status `error`.
+- **Not verified.** A banner is whatever the service chose to send. It is
+  evidence, not proof: any program can claim to be anything.
+
+Banner statuses:
+
+| Status | Meaning |
+|---|---|
+| `received` | At least one byte was read (`banner_truncated` is true if reading stopped at 1,024 bytes without a line feed). |
+| `no_data` | Connected; the service closed the connection without sending anything. |
+| `timeout` | Connected; nothing arrived within 2 seconds. |
+| `error` | The new connection failed (for example refused), or failed before any byte arrived. |
+| `skipped` | Not attempted: the 1,024-connection limit was reached. |
+| `interrupted` | Not attempted or not finished, because of Ctrl+C. |
+| `not_requested` | Shown for `open` results when `--banner` was not given. |
+
+Closed, filtered, error and unresolved results have no banner status
+(`null` in JSON, an empty cell in CSV).
+
+Banners are untrusted data from the network and are always escaped the same
+way: printable ASCII is kept, `\` becomes `\\`, and every other byte becomes
+an escape such as `\r`, `\n`, `\x1b` or `\xe9`. No terminal control character
+from a banner can reach your terminal, a JSON consumer or a spreadsheet, and
+the exact bytes can always be recovered from the escaped text. Banner
+content is never written to the log, even with `-v`.
+
+- **Text:** a "Banners" section after the summary lists each open port as
+  `address:port  status  banner`, showing at most the first 100 bytes of
+  each banner (followed by `...`). Without `--banner` the text report is
+  unchanged.
+- **JSON:** each result has `banner_status`, `banner` (the escaped text, or
+  `null`), `banner_bytes` (the number of bytes read), `banner_truncated`
+  and `banner_error` (with `errno` and `winerror`). There is no new
+  top-level key.
+- **CSV:** the six `banner_*` columns; the banner cell also gets the
+  formula guard. A banner error's `errno` and `winerror` are only in JSON.
+
+Ctrl+C during banner collection keeps every port result and every banner
+read so far, marks the rest `interrupted`, prints the report and exits with
+`130`. The report and the stderr message say that banner collection did not
+finish and that the port results are complete. If the scan itself is
+interrupted, no banner is read and open ports are marked `interrupted`.
+
+With `--workers` above 1 and a low `--rate`, Ctrl+C during banner
+collection may take effect only when the current wait for the rate limit
+ends, which is at most `1/rate` seconds (10 s at `--rate 0.1`); this has
+not been verified on every operating system. On Windows a Ctrl+C during a
+connection or a read may also wait for that step's own timeout.
 
 On Windows a refused connection takes about 2 seconds to be reported (the
 SYN is retried). The 3 s default leaves room for this; with `--timeout` below

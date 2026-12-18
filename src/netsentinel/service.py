@@ -30,6 +30,20 @@ After probing, every OPEN result gets the conventional service name for its
 port number from ``known_ports`` (``_name_services``), including the results
 of an interrupted scan. This is a lookup only: it creates no socket and
 never changes a result's status or any other field.
+
+With ``config.banner`` (``--banner``), a final step follows a scan that
+finished: banner collection (``_collect_banners``). Each OPEN result gets one
+new connection, to the resolved socket address stored in the plan, that only
+reads what the service sends (see ``_banner``). Reads run one at a time in
+the calling thread, through the scan's start gate (so the rate limit
+continues without a gap or a burst), and only while the scan's connection
+budget lasts: probes and banner connections together never exceed
+``MAX_TOTAL_PROBES``. OPEN results beyond the budget are marked SKIPPED.
+Banner collection never changes a result's status or any other field. If
+the scan itself is interrupted, no banner is read and every OPEN result is
+marked INTERRUPTED. If banner collection is interrupted, every port result
+and every banner read so far is kept, and the rest are marked INTERRUPTED.
+Without ``config.banner`` none of this runs.
 """
 
 import dataclasses
@@ -40,6 +54,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
+from netsentinel._banner import grab_banner
 from netsentinel._dispatch import Notice, run_concurrent
 from netsentinel._ratelimit import _Pacer, _StartGate, new_gate
 from netsentinel.config import (
@@ -58,6 +73,8 @@ from netsentinel.errors import (
 )
 from netsentinel.known_ports import conventional_service
 from netsentinel.models import (
+    BannerInfo,
+    BannerStatus,
     ErrorInfo,
     HostName,
     IPAddress,
@@ -111,7 +128,9 @@ class ScanDeps:
     """Replaceable dependencies. ``None`` means the real implementation.
 
     ``clock`` times each probe for ``elapsed_ms``; with more than one worker
-    it is called from several threads at once and must be thread-safe.
+    it is called from several threads at once and must be thread-safe. With
+    banner collection it is also the monotonic clock for each banner read's
+    deadline.
     ``pacer`` is the rate limiter's separate time source (``monotonic``,
     ``sleep`` and ``wait``); it is private to NetSentinel and meant for
     tests, and must suit the worker count. Waiting for the rate limit is
@@ -195,6 +214,7 @@ class _ScanPlan:
     skipped: tuple[SkippedAddress, ...] = ()
     rate: float = DEFAULT_RATE
     workers: int = DEFAULT_WORKERS
+    banner: bool = False
 
 
 _NETWORK_TYPES = (ipaddress.IPv4Network, ipaddress.IPv6Network)
@@ -420,6 +440,7 @@ def _plan_scan(request: ScanRequest, deps: ScanDeps) -> _ScanPlan:
         skipped=skipped,
         rate=config.rate,
         workers=config.workers,
+        banner=config.banner,
     )
 
 
@@ -471,18 +492,13 @@ def _execute_plan(plan: _ScanPlan, deps: ScanDeps, now: Callable[[], datetime]) 
         partial = ScanSummary(
             started_at=plan.started_at,
             finished_at=now(),
-            results=_name_services(results),
+            results=_banners_interrupted(plan, _name_services(results)),
             interrupted=True,
             skipped=plan.skipped,
         )
         raise ScanInterrupted(partial) from exc
 
-    return ScanSummary(
-        started_at=plan.started_at,
-        finished_at=now(),
-        results=_name_services(results),
-        skipped=plan.skipped,
-    )
+    return _finish(plan, deps, now, gate, _name_services(results))
 
 
 def _execute_concurrently(
@@ -507,16 +523,181 @@ def _execute_concurrently(
         clock=deps.clock,
         notice=deps.notice,
     )
-    summary = ScanSummary(
+    results = _name_services(outcome.results)
+    if outcome.interrupt is not None:
+        summary = ScanSummary(
+            started_at=plan.started_at,
+            finished_at=now(),
+            results=_banners_interrupted(plan, results),
+            interrupted=True,
+            skipped=plan.skipped,
+        )
+        raise ScanInterrupted(summary) from outcome.interrupt
+    return _finish(plan, deps, now, gate, results)
+
+
+def _finish(
+    plan: _ScanPlan,
+    deps: ScanDeps,
+    now: Callable[[], datetime],
+    gate: _StartGate,
+    results: tuple[ScanResult, ...],
+) -> ScanSummary:
+    """Build the summary of a scan that finished, collecting banners first
+    if they were requested. ``finished_at`` is read after the last banner.
+
+    Raises:
+        ScanInterrupted: Ctrl+C during banner collection.
+    """
+    if plan.banner:
+        results = _collect_banners(plan, results, deps, gate, now)
+    return ScanSummary(
         started_at=plan.started_at,
         finished_at=now(),
-        results=_name_services(outcome.results),
-        interrupted=outcome.interrupt is not None,
+        results=results,
         skipped=plan.skipped,
     )
-    if outcome.interrupt is not None:
-        raise ScanInterrupted(summary) from outcome.interrupt
-    return summary
+
+
+def _is_banner_candidate(result: ScanResult) -> bool:
+    return result.status is ScanStatus.OPEN and result.port is not None
+
+
+def _with_banner(result: ScanResult, status: BannerStatus) -> ScanResult:
+    return dataclasses.replace(result, banner=BannerInfo(status))
+
+
+def _banners_interrupted(
+    plan: _ScanPlan, results: tuple[ScanResult, ...]
+) -> tuple[ScanResult, ...]:
+    """The scan was interrupted: with ``--banner``, mark OPEN results
+    INTERRUPTED, because their banners were requested but never read."""
+    if not plan.banner:
+        return results
+    return tuple(
+        _with_banner(result, BannerStatus.INTERRUPTED) if _is_banner_candidate(result) else result
+        for result in results
+    )
+
+
+def _planned_addresses(
+    plan: _ScanPlan, results: tuple[ScanResult, ...]
+) -> list[ResolvedAddress | None]:
+    """The planned resolved address behind each result of a finished scan.
+
+    A finished scan has exactly one result per plan entry, in plan order: the
+    placeholder itself for an unresolved target, then one result per address
+    and port. Each result is checked against its entry, so a banner
+    connection can only ever go to an address the plan approved.
+
+    Raises:
+        RuntimeError: the results do not match the plan.
+    """
+    expected: list[ScanResult | tuple[str, ResolvedAddress, int]] = []
+    for item in plan.items:
+        if isinstance(item, ScanResult):
+            expected.append(item)
+            continue
+        expected.extend(
+            (item.label, address, port) for address in item.addresses for port in plan.ports
+        )
+    if len(expected) != len(results):
+        raise RuntimeError("scan results do not match the scan plan")
+    addresses: list[ResolvedAddress | None] = []
+    for entry, result in zip(expected, results, strict=True):
+        if isinstance(entry, ScanResult):
+            if result != entry:
+                raise RuntimeError("scan results do not match the scan plan")
+            addresses.append(None)
+            continue
+        label, address, port = entry
+        if (result.target, result.address, result.port) != (label, address.ip_text, port):
+            raise RuntimeError("scan results do not match the scan plan")
+        addresses.append(address)
+    return addresses
+
+
+def _notify(deps: ScanDeps, message: str) -> None:
+    if deps.notice is not None:
+        deps.notice(message)
+
+
+def _collect_banners(
+    plan: _ScanPlan,
+    results: tuple[ScanResult, ...],
+    deps: ScanDeps,
+    gate: _StartGate,
+    now: Callable[[], datetime],
+) -> tuple[ScanResult, ...]:
+    """Step 6: read the banner of each OPEN result, one at a time.
+
+    Only the planned addresses are connected to, through ``gate``, and only
+    as many as the connection budget left after the scan allows; the rest
+    are marked SKIPPED. Nothing read is logged.
+
+    Raises:
+        ScanInterrupted: Ctrl+C; carries every port result, every banner
+            read so far, and INTERRUPTED for the rest.
+        RuntimeError: the results do not match the plan, or the gate was
+            cancelled before a read could start.
+    """
+    rows = list(results)
+    addresses = _planned_addresses(plan, results)
+    eligible = [
+        index
+        for index, result in enumerate(rows)
+        if _is_banner_candidate(result) and addresses[index] is not None
+    ]
+    allowance = max(0, MAX_TOTAL_PROBES - plan.total_probes)
+    to_read, over_budget = eligible[:allowance], eligible[allowance:]
+    for index in over_budget:
+        rows[index] = _with_banner(rows[index], BannerStatus.SKIPPED)
+    done = 0
+    try:
+        if over_budget:
+            _notify(
+                deps,
+                f"banner collection skipped for {len(over_budget)} open port(s): "
+                f"the limit of {MAX_TOTAL_PROBES} connections per run was reached",
+            )
+        if to_read:
+            _notify(deps, f"collecting banners from {len(to_read)} open port(s), one at a time")
+        for index in to_read:
+            address = addresses[index]
+            port = rows[index].port
+            assert address is not None  # noqa: S101 - eligible rows have both
+            assert port is not None  # noqa: S101
+            info = grab_banner(
+                address,
+                port,
+                timeout=plan.timeout,
+                gate=gate,
+                socket_factory=deps.socket_factory,
+                clock=deps.clock,
+            )
+            if info is None:
+                raise RuntimeError("the start gate was cancelled during banner collection")
+            rows[index] = dataclasses.replace(rows[index], banner=info)
+            done += 1
+    except KeyboardInterrupt as exc:
+        gate.cancel()
+        for index in to_read[done:]:
+            rows[index] = _with_banner(rows[index], BannerStatus.INTERRUPTED)
+        summary = ScanSummary(
+            started_at=plan.started_at,
+            finished_at=now(),
+            results=tuple(rows),
+            interrupted=True,
+            skipped=plan.skipped,
+            banner_interrupted=True,
+        )
+        raise ScanInterrupted(summary) from exc
+    _log.debug(
+        "banner collection: %d read, %d skipped for the connection limit",
+        len(to_read),
+        len(over_budget),
+    )
+    return tuple(rows)
 
 
 def run_scan(request: ScanRequest, deps: ScanDeps | None = None) -> ScanSummary:

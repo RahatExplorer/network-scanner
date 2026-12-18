@@ -23,6 +23,7 @@ PACKAGE_DIR = SRC / "netsentinel"
 
 EXPECTED_MODULES = {
     "netsentinel",
+    "netsentinel._banner",
     "netsentinel._dispatch",
     "netsentinel._ratelimit",
     "netsentinel.__main__",
@@ -193,6 +194,66 @@ def test_no_banned_calls_or_attributes(path: Path) -> None:
     assert problems == []
 
 
+# Socket methods that transmit data (or wrap the socket in a writable file).
+# NetSentinel only connects and, for banners, reads: none of these may appear
+# anywhere in the package, on any object.
+SENDING_METHODS = {"send", "sendall", "sendto", "sendmsg", "sendfile", "makefile", "write"}
+SENDING_MODULES = ("scanner.py", "_banner.py", "_dispatch.py", "service.py")
+
+
+@pytest.mark.parametrize("name", SENDING_MODULES)
+def test_network_modules_never_call_a_sending_method(name: str) -> None:
+    path = PACKAGE_DIR / name
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    calls = [
+        f"line {node.lineno}: .{node.func.attr}()"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in SENDING_METHODS
+    ]
+    assert calls == []
+
+
+def test_no_module_calls_a_socket_sending_method() -> None:
+    for path in _source_files():
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                assert node.func.attr not in SENDING_METHODS - {"write"}, (path.name, node.lineno)
+
+
+# Every call in _banner.py, by name. A new call there is a deliberate change:
+# the banner connection may only be created through the gate, connected,
+# given timeouts and read from.
+BANNER_CALLS_ALLOWED = {
+    "BannerInfo",
+    "ErrorInfo.from_exception",
+    "_read",
+    "address.sockaddr_for_port",
+    "bytearray",
+    "bytes",
+    "chunk.find",
+    "factory",
+    "gate.issue",
+    "gate.open",
+    "len",
+    "now",
+    "sock.connect",
+    "sock.recv",
+    "sock.settimeout",
+}
+
+
+def test_banner_module_only_connects_and_reads() -> None:
+    path = PACKAGE_DIR / "_banner.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    calls = {_call_name(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+    assert calls <= BANNER_CALLS_ALLOWED, calls - BANNER_CALLS_ALLOWED
+    socket_methods = {name.split(".", 1)[1] for name in calls if name.startswith("sock.")}
+    assert socket_methods == {"settimeout", "connect", "recv"}
+
+
 TOP_LEVEL_CALLS_ALLOWED = {
     "_v4",
     "_v6",
@@ -238,6 +299,7 @@ ALLOWED_IMPORTS = {
     "resolver": {"errors", "config", "models"},
     "safety": {"errors", "config", "models"},
     "_ratelimit": set(),
+    "_banner": {"config", "models", "scanner", "_ratelimit"},
     "_dispatch": {"models", "scanner", "_ratelimit"},
     "scanner": {"errors", "config", "models", "_ratelimit"},
     "reporter": {"__init__", "errors", "models"},
@@ -252,6 +314,7 @@ ALLOWED_IMPORTS = {
         "_ratelimit",
         "_dispatch",
         "known_ports",
+        "_banner",
     },
     "cli": {"__init__", "errors", "config", "models", "validator", "reporter", "service"},
     "__main__": {"cli"},
