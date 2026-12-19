@@ -241,6 +241,140 @@ class SkippedAddress:
     reason: str  # "network" or "broadcast"
 
 
+class HostClassification(StrEnum):
+    """What the TCP results of one scanned address show (``--discover``).
+
+    Derived only from the probes already run; no probe is ever added for it.
+    None of these says what the host is or whether it is up: a firewall,
+    proxy or other middlebox can answer for an address, and silence can
+    mean filtering just as well as no host.
+    """
+
+    TCP_RESPONSIVE = "tcp_responsive"  # at least one connection was accepted
+    TCP_RESPONSE_OBSERVED = "tcp_response_observed"  # refused, never accepted
+    NO_RESPONSE_OBSERVED = "no_response_observed"  # every planned port timed out
+    INCONCLUSIVE = "inconclusive"  # nothing seen, and the evidence is incomplete
+
+
+class EvidenceGap(StrEnum):
+    """Why the TCP evidence for one address is incomplete."""
+
+    UNRESOLVED = "unresolved"  # the target had no address to probe
+    PROBE_ERROR = "probe_error"  # a probe failed with a local or network error
+    NOT_TESTED = "not_tested"  # a planned probe has no result (interrupted)
+
+
+_MIN_PORT: Final = 1
+_MAX_PORT: Final = 65535
+
+
+def _check_count(name: str, value: object) -> None:
+    if type(value) is not int:
+        raise TypeError(f"{name} must be an int")
+    if value < 0:
+        raise ValueError(f"{name} must not be negative")
+
+
+@dataclass(frozen=True, slots=True)
+class HostEvidence:
+    """The raw TCP evidence for one scanned address of one target.
+
+    The counts cover the planned ports of this address: each planned port is
+    exactly one of open (listed in ``open_ports``), closed (refused),
+    filtered (timed out), error, or not tested (no result because the scan
+    was interrupted). An unresolved target has ``address`` ``None`` and every
+    planned port not tested.
+
+    ``classification`` and ``gaps`` are derived from these fields by fixed
+    rules, so they can never disagree with the evidence:
+
+    1. any open port: ``tcp_responsive``;
+    2. otherwise any closed port: ``tcp_response_observed``;
+    3. otherwise every planned port filtered: ``no_response_observed``;
+    4. otherwise (errors, untested ports, no address): ``inconclusive``.
+
+    Errors and untested ports are never counted as timeouts.
+    """
+
+    target: str
+    address: str | None
+    ports_planned: int
+    open_ports: tuple[int, ...] = ()
+    closed: int = 0
+    filtered: int = 0
+    errors: int = 0
+    not_tested: int = 0
+
+    def __post_init__(self) -> None:
+        if type(self.target) is not str:
+            raise TypeError("target must be a str")
+        if self.address is not None and type(self.address) is not str:
+            raise TypeError("address must be a str or None")
+        for name in ("ports_planned", "closed", "filtered", "errors", "not_tested"):
+            _check_count(name, getattr(self, name))
+        if self.ports_planned < 1:
+            raise ValueError("ports_planned must be at least 1")
+        if type(self.open_ports) is not tuple:
+            raise TypeError("open_ports must be a tuple")
+        for port in self.open_ports:
+            if type(port) is not int:
+                raise TypeError("open_ports must hold ints")
+            if not _MIN_PORT <= port <= _MAX_PORT:
+                raise ValueError(f"open port {port} is outside {_MIN_PORT}-{_MAX_PORT}")
+        if list(self.open_ports) != sorted(set(self.open_ports)):
+            raise ValueError("open_ports must be strictly ascending")
+        accounted = len(self.open_ports) + self.closed + self.filtered + self.errors
+        if accounted + self.not_tested != self.ports_planned:
+            raise ValueError("the port counts must add up to ports_planned")
+        if self.address is None and accounted:
+            raise ValueError("an unresolved target cannot have probe results")
+
+    @property
+    def ports_tested(self) -> int:
+        """Planned ports with a result (open, closed, filtered or error)."""
+        return self.ports_planned - self.not_tested
+
+    @property
+    def gaps(self) -> tuple[EvidenceGap, ...]:
+        """Why the evidence is incomplete, in a fixed order; empty if complete."""
+        if self.address is None:
+            return (EvidenceGap.UNRESOLVED,)
+        gaps: list[EvidenceGap] = []
+        if self.errors:
+            gaps.append(EvidenceGap.PROBE_ERROR)
+        if self.not_tested:
+            gaps.append(EvidenceGap.NOT_TESTED)
+        return tuple(gaps)
+
+    @property
+    def classification(self) -> HostClassification:
+        """The classification rules in the class docstring, in that order."""
+        if self.open_ports:
+            return HostClassification.TCP_RESPONSIVE
+        if self.closed:
+            return HostClassification.TCP_RESPONSE_OBSERVED
+        if self.filtered == self.ports_planned:
+            return HostClassification.NO_RESPONSE_OBSERVED
+        return HostClassification.INCONCLUSIVE
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "target": self.target,
+            "address": self.address,
+            "classification": str(self.classification),
+            "ports_planned": self.ports_planned,
+            "ports_tested": self.ports_tested,
+            "open": len(self.open_ports),
+            "closed": self.closed,
+            "filtered": self.filtered,
+            "error": self.errors,
+            "not_tested": self.not_tested,
+            "open_ports": list(self.open_ports),
+            "complete": not self.gaps,
+            "gaps": [str(gap) for gap in self.gaps],
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class ScanSummary:
     """All results of one run, in target, address and port order.
@@ -254,6 +388,11 @@ class ScanSummary:
 
     ``profile`` is the name of the built-in scan profile whose ports were
     scanned, or ``None`` when the ports were given explicitly.
+
+    ``hosts`` is the host-level TCP evidence, one entry per planned address
+    (and per unresolved target) in plan order, when host discovery was
+    requested; otherwise ``None``. It is derived from ``results`` and the
+    scan plan only.
     """
 
     started_at: datetime
@@ -263,6 +402,7 @@ class ScanSummary:
     skipped: tuple[SkippedAddress, ...] = ()
     banner_interrupted: bool = False
     profile: str | None = None
+    hosts: tuple[HostEvidence, ...] | None = None
 
     def counts(self) -> dict[ScanStatus, int]:
         totals = dict.fromkeys(ScanStatus, 0)

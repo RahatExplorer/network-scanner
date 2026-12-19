@@ -1846,6 +1846,7 @@ def test_no_new_command_line_options() -> None:
             "--banner",
             "--profile",
             "--list-profiles",
+            "--discover",
             "--format",
             "-o",
             "--output",

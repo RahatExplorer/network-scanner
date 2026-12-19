@@ -21,8 +21,11 @@ also collects the banner each open port sends on its own after a new
 connection (see [Banner collection](#banner-collection)); it never sends
 anything to the port. Instead of a port list, `--profile` scans one of four
 fixed, built-in port lists (see [Scan profiles](#scan-profiles)).
-NetSentinel does not identify products or versions,
-probe application protocols or discover hosts. It is not published on PyPI;
+`--discover` adds a per-address summary of what those same TCP results show
+(see [Host discovery](#host-discovery)); it sends no probes of its own and
+never declares a host offline.
+NetSentinel does not identify products or versions, probe application
+protocols, or use ICMP, ARP or UDP. It is not published on PyPI;
 install it from a checkout of this repository.
 
 ## Responsible use
@@ -104,8 +107,9 @@ PYTHONPATH=src python3 -m netsentinel --help
 netsentinel [-h] [--version] [--list-profiles]
             (-p PORTS | --profile PROFILE) [--timeout SEC]
             [--dns-timeout SEC] [--rate N] [--workers N] [-4 | -6]
-            [--allow-public] [--banner] [--format {text,json,csv}]
-            [-o FILE] [--force] [--show-closed] [-v] TARGET [TARGET ...]
+            [--allow-public] [--banner] [--discover]
+            [--format {text,json,csv}] [-o FILE] [--force] [--show-closed]
+            [-v] TARGET [TARGET ...]
 ```
 
 - Every scan needs exactly one of `-p/--ports` or `--profile`; there is no
@@ -188,12 +192,16 @@ netsentinel [-h] [--version] [--list-profiles]
   [Scan profiles](#scan-profiles).
 - `--banner` collects the banner of each open port after the scan; see
   [Banner collection](#banner-collection). It is off by default.
+- `--discover` classifies each scanned address from the scan's own TCP
+  results; see [Host discovery](#host-discovery). It is off by default and
+  adds no probes.
 - `--format` is `text` (default), `json` or `csv`. The text report hides
   closed ports unless `--show-closed` is given; JSON and CSV always list
   every result and ignore `--show-closed`.
 - JSON reports have `"schema_version": 1`. Within version 1, new keys may be
-  added (as `service`, `service_basis`, the `banner_*` keys and the
-  top-level `scan_profile` were);
+  added (as `service`, `service_basis`, the `banner_*` keys, the
+  top-level `scan_profile` and, with `--discover` only, the top-level
+  `host_discovery` were);
   existing keys keep their names, order, types and meaning. A change that removes, renames or
   redefines a key would increase the version.
 
@@ -211,7 +219,9 @@ order. `service` and `service_basis` were added after them (see
 [Service names](#service-names)), then the six `banner_*` columns (see
 [Banner collection](#banner-collection)), then `scan_profile` (see
 [Scan profiles](#scan-profiles)). New columns are only ever added at the
-end.
+end. With `--discover` only, one more column follows, `host_classification`
+(see [Host discovery](#host-discovery)); without it the header is exactly
+the one above.
 
 - The header is always written, even when there are no results. There are
   no metadata rows: start and finish times and the "interrupted" flag are
@@ -310,6 +320,76 @@ reported with its conventional service name only, never as verified (see
 [Service names](#service-names)). Choose profiles and targets you are
 authorized to scan; a profile does not make any scan safer or more
 permitted.
+
+### Host discovery
+
+`--discover` summarizes, for each scanned address, what the TCP results of
+the same scan show. It is an interpretation of results already collected,
+not a separate probe: it creates no socket, sends nothing, resolves nothing
+and never adds a port. The ports given with `-p` or `--profile` are the only
+evidence.
+
+```sh
+netsentinel --discover --profile quick 192.168.1.10
+netsentinel --discover -p 22,80,443 10.0.0.0/29
+netsentinel --discover -p 22,443 --format json -o hosts.json 10.0.0.5
+```
+
+Every address of every target gets one entry, in scan order (a name that
+resolves to two addresses gets two; an unresolved name gets one, with no
+address). Each planned port of an address counts as exactly one of: open
+(the connection was accepted), closed (refused), filtered (timed out),
+error (a local or network error, such as "no route to host" or "too many
+open files"), or not tested (no result, because the scan was interrupted).
+The classification follows from those counts, first rule that applies:
+
+| Classification | Rule | What it means, and what it does not |
+|---|---|---|
+| `tcp_responsive` | at least one port open | Something accepted a TCP connection on a tested port. It does not identify the host or its operating system, and the endpoint may be a proxy or other middlebox. |
+| `tcp_response_observed` | no port open, at least one closed | A refusal came back. It may come from a firewall, proxy or other middlebox rather than the host. |
+| `no_response_observed` | every planned port filtered | Every tested port timed out, with nothing missing. This is **not** "offline" or "does not exist": filtering, a firewall, or simply unused ports look the same. |
+| `inconclusive` | anything else | Nothing was seen, and errors, untested ports or a failed lookup leave the evidence incomplete. |
+
+Errors, untested ports and unresolved targets are never counted as
+timeouts, so they can never produce `no_response_observed`. Each entry also
+lists its gaps: `unresolved`, `probe_error`, `not_tested`. An address with
+an open or closed port keeps that classification even if it has gaps.
+
+Reports, only with `--discover` (without it every format is unchanged):
+
+- **Text:** a "Host discovery" section at the end, with each address's
+  classification and evidence (`1 open (22), 19 closed; 20/20 ports tested`),
+  a count per classification and notes on what the classifications cannot
+  show.
+- **JSON:** a top-level `host_discovery` object, after every other key, with
+  `counts` (per classification) and `hosts`, one object per address:
+  `target`, `address`, `classification`, `ports_planned`, `ports_tested`,
+  `open`, `closed`, `filtered`, `error`, `not_tested`, `open_ports`,
+  `complete` and `gaps`. `schema_version` stays `1`.
+- **CSV:** one extra last column, `host_classification`, holding the
+  classification of each row's target and address. The counts and gaps are
+  only in the text and JSON reports. An address with no result at all (only
+  possible after Ctrl+C) has no CSV row, so it appears only in text and JSON.
+  Still one report, one file.
+
+Safety and limits are exactly those of the scan: the same target checks,
+`--allow-public` rule, 64-target and 1,024-connection limits, rate limit,
+workers and timeouts. A scan over the connection limit is refused before
+any connection, so no host is ever left half-scanned by the limit. With
+`--banner`, banner connections never change a port result, so they never
+change a classification; skipped banners do not either. After Ctrl+C the
+report covers every planned address: probes that did not run are counted as
+not tested, so an interrupted host is `inconclusive` unless something
+already answered. If Ctrl+C arrives during banner collection the port
+results, and so the classifications, are complete.
+
+Limitations: only TCP connect results are used; there is no ICMP, ARP or
+UDP. Few ports mean little evidence: `no_response_observed` after three
+ports says much less than after fifty. A timeout can also come from a slow
+network or a `--timeout` that is too short (on Windows a refusal takes about
+2 s; see below). The classification is about addresses, not machines: two
+addresses of one machine are two entries, and one address can front many
+machines.
 
 ### Service names
 
