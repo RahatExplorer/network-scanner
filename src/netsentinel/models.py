@@ -1,10 +1,13 @@
 """Immutable data types shared across NetSentinel modules."""
 
+import errno
 import ipaddress
 import socket
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Final, Self
 
 type IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
@@ -66,6 +69,148 @@ class ErrorInfo:
             "errno": self.errno,
             "winerror": self.winerror,
         }
+
+
+class ErrorCategory(StrEnum):
+    """The cause of an error, as far as its codes or type show it.
+
+    Derived from the error information already recorded (never stored, never
+    from the message text, which the operating system may translate). An
+    error whose codes are missing, unknown or contradictory is ``OTHER``.
+    """
+
+    RESOLUTION_FAILED = "resolution_failed"
+    RESOLUTION_TIMEOUT = "resolution_timeout"
+    RESOLUTION_CAPACITY = "resolution_capacity"
+    PERMISSION_DENIED = "permission_denied"
+    LOCAL_RESOURCES = "local_resources"
+    ADDRESS_UNAVAILABLE = "address_unavailable"
+    HOST_UNREACHABLE = "host_unreachable"
+    NETWORK_UNREACHABLE = "network_unreachable"
+    CONNECTION_REFUSED = "connection_refused"
+    CONNECTION_RESET = "connection_reset"
+    OTHER = "other"
+
+
+# The categories a failed name lookup can have, in report order.
+RESOLUTION_ERROR_CATEGORIES: Final = (
+    ErrorCategory.RESOLUTION_FAILED,
+    ErrorCategory.RESOLUTION_TIMEOUT,
+    ErrorCategory.RESOLUTION_CAPACITY,
+    ErrorCategory.OTHER,
+)
+# The categories a socket error (a probe's or a banner read's) can have.
+SOCKET_ERROR_CATEGORIES: Final = (
+    ErrorCategory.PERMISSION_DENIED,
+    ErrorCategory.LOCAL_RESOURCES,
+    ErrorCategory.ADDRESS_UNAVAILABLE,
+    ErrorCategory.HOST_UNREACHABLE,
+    ErrorCategory.NETWORK_UNREACHABLE,
+    ErrorCategory.CONNECTION_REFUSED,
+    ErrorCategory.CONNECTION_RESET,
+    ErrorCategory.OTHER,
+)
+
+# Symbolic error names and their categories: the POSIX names, and the
+# Winsock names that Python reports on Windows. A name not listed here
+# (a timeout, EADDRINUSE, EINVAL, ...) is OTHER.
+_ERROR_NAMES: Final[Mapping[str, ErrorCategory]] = MappingProxyType(
+    {
+        "EACCES": ErrorCategory.PERMISSION_DENIED,
+        "EPERM": ErrorCategory.PERMISSION_DENIED,
+        "WSAEACCES": ErrorCategory.PERMISSION_DENIED,
+        "EMFILE": ErrorCategory.LOCAL_RESOURCES,
+        "ENFILE": ErrorCategory.LOCAL_RESOURCES,
+        "ENOBUFS": ErrorCategory.LOCAL_RESOURCES,
+        "ENOMEM": ErrorCategory.LOCAL_RESOURCES,
+        "WSAEMFILE": ErrorCategory.LOCAL_RESOURCES,
+        "WSAENOBUFS": ErrorCategory.LOCAL_RESOURCES,
+        "EADDRNOTAVAIL": ErrorCategory.ADDRESS_UNAVAILABLE,
+        "EAFNOSUPPORT": ErrorCategory.ADDRESS_UNAVAILABLE,
+        "WSAEADDRNOTAVAIL": ErrorCategory.ADDRESS_UNAVAILABLE,
+        "WSAEAFNOSUPPORT": ErrorCategory.ADDRESS_UNAVAILABLE,
+        "EHOSTUNREACH": ErrorCategory.HOST_UNREACHABLE,
+        "EHOSTDOWN": ErrorCategory.HOST_UNREACHABLE,
+        "WSAEHOSTUNREACH": ErrorCategory.HOST_UNREACHABLE,
+        "WSAEHOSTDOWN": ErrorCategory.HOST_UNREACHABLE,
+        "ENETUNREACH": ErrorCategory.NETWORK_UNREACHABLE,
+        "ENETDOWN": ErrorCategory.NETWORK_UNREACHABLE,
+        "WSAENETUNREACH": ErrorCategory.NETWORK_UNREACHABLE,
+        "WSAENETDOWN": ErrorCategory.NETWORK_UNREACHABLE,
+        "ECONNREFUSED": ErrorCategory.CONNECTION_REFUSED,
+        "WSAECONNREFUSED": ErrorCategory.CONNECTION_REFUSED,
+        "ECONNRESET": ErrorCategory.CONNECTION_RESET,
+        "ECONNABORTED": ErrorCategory.CONNECTION_RESET,
+        "WSAECONNRESET": ErrorCategory.CONNECTION_RESET,
+        "WSAECONNABORTED": ErrorCategory.CONNECTION_RESET,
+    }
+)
+
+# Windows error numbers (``winerror``) are the same on every Windows
+# version, so they are listed here explicitly (Microsoft's Winsock error
+# codes). Only Windows sets ``winerror``.
+_WINSOCK_CODES: Final[Mapping[int, str]] = MappingProxyType(
+    {
+        10013: "WSAEACCES",
+        10024: "WSAEMFILE",
+        10047: "WSAEAFNOSUPPORT",
+        10049: "WSAEADDRNOTAVAIL",
+        10050: "WSAENETDOWN",
+        10051: "WSAENETUNREACH",
+        10053: "WSAECONNABORTED",
+        10054: "WSAECONNRESET",
+        10055: "WSAENOBUFS",
+        10061: "WSAECONNREFUSED",
+        10064: "WSAEHOSTDOWN",
+        10065: "WSAEHOSTUNREACH",
+    }
+)
+
+# NetSentinel's own lookup errors (``netsentinel.errors``), by class name.
+_RESOLUTION_TYPES: Final[Mapping[str, ErrorCategory]] = MappingProxyType(
+    {
+        "ResolutionError": ErrorCategory.RESOLUTION_FAILED,
+        "ResolutionTimeout": ErrorCategory.RESOLUTION_TIMEOUT,
+        "ResolutionCapacityError": ErrorCategory.RESOLUTION_CAPACITY,
+    }
+)
+
+
+def _code_category(value: object, names: Mapping[int, str]) -> ErrorCategory | None:
+    """The category of one error code, or ``None`` if it is missing or unknown."""
+    if type(value) is not int:
+        return None
+    name = names.get(value)
+    return None if name is None else _ERROR_NAMES.get(name)
+
+
+def socket_error_category(
+    error: ErrorInfo, errno_names: Mapping[int, str] = errno.errorcode
+) -> ErrorCategory:
+    """The category of a socket error, from its ``errno`` and ``winerror``.
+
+    ``errno`` numbers differ between systems (no route to host is 113 on
+    Linux, 65 on macOS and 10065 on Windows), so ``errno`` is read through
+    the running system's own table of names (``errno.errorcode``; tests pass
+    another system's table). ``winerror`` is read through the fixed Winsock
+    table. If the two codes give different categories, or neither is
+    known, the result is ``OTHER``. The type name and message are not used.
+    """
+    from_errno = _code_category(error.errno, errno_names)
+    from_winerror = _code_category(error.winerror, _WINSOCK_CODES)
+    if from_errno is None:
+        return from_winerror or ErrorCategory.OTHER
+    if from_winerror is None or from_winerror is from_errno:
+        return from_errno
+    return ErrorCategory.OTHER
+
+
+def resolution_error_category(error: ErrorInfo) -> ErrorCategory:
+    """The category of a failed lookup, from NetSentinel's own error class name."""
+    name = error.type_name
+    if type(name) is not str:
+        return ErrorCategory.OTHER
+    return _RESOLUTION_TYPES.get(name, ErrorCategory.OTHER)
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,6 +322,11 @@ class BannerInfo:
         """``data`` escaped to printable ASCII (see ``escape_bytes``)."""
         return escape_bytes(self.data)
 
+    @property
+    def error_category(self) -> ErrorCategory | None:
+        """The category of ``error`` (see ``socket_error_category``), or ``None``."""
+        return None if self.error is None else socket_error_category(self.error)
+
 
 @dataclass(frozen=True, slots=True)
 class ScanResult:
@@ -189,6 +339,9 @@ class ScanResult:
     ``banner`` is what banner collection found for an OPEN port, or ``None``
     when it was not requested. A banner is data the peer sent; it is not
     verified and never changes ``status`` or ``service``.
+
+    ``error_category`` is derived from ``status`` and ``error``; it is never
+    stored.
     """
 
     target: str
@@ -211,6 +364,26 @@ class ScanResult:
             return BANNER_NOT_REQUESTED
         return None
 
+    @property
+    def error_category(self) -> ErrorCategory | None:
+        """The category of this result's error.
+
+        An UNRESOLVED result has a lookup category and an ERROR result a
+        socket category; either is ``OTHER`` if its error information is
+        missing. Any other result has a category only if it carries error
+        information (NetSentinel never attaches any), and otherwise ``None``.
+        """
+        if self.error is not None:
+            return self._category(self.error)
+        if self.status in (ScanStatus.UNRESOLVED, ScanStatus.ERROR):
+            return ErrorCategory.OTHER
+        return None
+
+    def _category(self, error: ErrorInfo) -> ErrorCategory:
+        if self.status is ScanStatus.UNRESOLVED:
+            return resolution_error_category(error)
+        return socket_error_category(error)
+
     def to_dict(self) -> dict[str, object]:
         banner = self.banner
         return {
@@ -219,7 +392,9 @@ class ScanResult:
             "port": self.port,
             "status": str(self.status),
             "elapsed_ms": None if self.elapsed_ms is None else round(self.elapsed_ms, 3),
-            "error": None if self.error is None else self.error.to_dict(),
+            "error": (
+                None if self.error is None else _error_dict(self.error, self._category(self.error))
+            ),
             "service": self.service,
             "service_basis": None if self.service is None else SERVICE_BASIS_PORT,
             "banner_status": self.banner_status,
@@ -227,9 +402,16 @@ class ScanResult:
             "banner_bytes": None if banner is None else len(banner.data),
             "banner_truncated": None if banner is None else banner.truncated,
             "banner_error": (
-                None if banner is None or banner.error is None else banner.error.to_dict()
+                None
+                if banner is None or banner.error is None
+                else _error_dict(banner.error, socket_error_category(banner.error))
             ),
         }
+
+
+def _error_dict(error: ErrorInfo, category: ErrorCategory) -> dict[str, object]:
+    """An error's JSON object: its recorded fields, then the derived category."""
+    return {**error.to_dict(), "category": str(category)}
 
 
 @dataclass(frozen=True, slots=True)

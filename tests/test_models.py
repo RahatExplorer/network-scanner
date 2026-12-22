@@ -1,4 +1,5 @@
 import dataclasses
+import errno
 import ipaddress
 import json
 import socket
@@ -107,7 +108,7 @@ def test_scan_result_to_dict() -> None:
         80,
         ScanStatus.ERROR,
         elapsed_ms=1.23456,
-        error=ErrorInfo("OSError", "unreachable", 113, None),
+        error=ErrorInfo("OSError", "unreachable", errno.EHOSTUNREACH, None),
     )
     assert result.to_dict() == {
         "target": "host.test",
@@ -115,7 +116,14 @@ def test_scan_result_to_dict() -> None:
         "port": 80,
         "status": "error",
         "elapsed_ms": 1.235,
-        "error": {"type": "OSError", "message": "unreachable", "errno": 113, "winerror": None},
+        # P4.4: the derived category follows the recorded fields.
+        "error": {
+            "type": "OSError",
+            "message": "unreachable",
+            "errno": errno.EHOSTUNREACH,
+            "winerror": None,
+            "category": "host_unreachable",
+        },
         "service": None,
         "service_basis": None,
         "banner_status": None,
@@ -293,15 +301,23 @@ def test_to_dict_banner_keys_for_each_case() -> None:
     failed = dataclasses.replace(
         open_row,
         banner=BannerInfo(
-            BannerStatus.ERROR, error=ErrorInfo("ConnectionRefusedError", "refused", 111)
+            BannerStatus.ERROR,
+            error=ErrorInfo("ConnectionRefusedError", "refused", errno.ECONNREFUSED),
         ),
     )
+    # P4.4: the derived category follows the recorded fields.
     assert banner_keys(failed) == [
         "error",
         None,
         0,
         False,
-        {"type": "ConnectionRefusedError", "message": "refused", "errno": 111, "winerror": None},
+        {
+            "type": "ConnectionRefusedError",
+            "message": "refused",
+            "errno": errno.ECONNREFUSED,
+            "winerror": None,
+            "category": "connection_refused",
+        },
     ]
     closed = ScanResult("t", "10.0.0.1", 23, ScanStatus.CLOSED)
     assert banner_keys(closed) == [None, None, None, None, None]

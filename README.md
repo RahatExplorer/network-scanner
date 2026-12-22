@@ -23,7 +23,9 @@ anything to the port. Instead of a port list, `--profile` scans one of four
 fixed, built-in port lists (see [Scan profiles](#scan-profiles)).
 `--discover` adds a per-address summary of what those same TCP results show
 (see [Host discovery](#host-discovery)); it sends no probes of its own and
-never declares a host offline.
+never declares a host offline. Every error in a report also gets a cause
+category derived from its error codes (see
+[Error categories](#error-categories)).
 NetSentinel does not identify products or versions, probe application
 protocols, or use ICMP, ARP or UDP. It is not published on PyPI;
 install it from a checkout of this repository.
@@ -200,8 +202,9 @@ netsentinel [-h] [--version] [--list-profiles]
   every result and ignore `--show-closed`.
 - JSON reports have `"schema_version": 1`. Within version 1, new keys may be
   added (as `service`, `service_basis`, the `banner_*` keys, the
-  top-level `scan_profile` and, with `--discover` only, the top-level
-  `host_discovery` were);
+  top-level `scan_profile`, `banner_interrupted` and `error_counts`, the
+  `category` key at the end of each error object and, with `--discover`
+  only, the top-level `host_discovery` were);
   existing keys keep their names, order, types and meaning. A change that removes, renames or
   redefines a key would increase the version.
 
@@ -211,15 +214,18 @@ netsentinel [-h] [--version] [--list-profiles]
 order, with these columns:
 
 ```text
-target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror,service,service_basis,banner_status,banner,banner_bytes,banner_truncated,banner_error_type,banner_error_message,scan_profile
+target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror,service,service_basis,banner_status,banner,banner_bytes,banner_truncated,banner_error_type,banner_error_message,scan_profile,error_category,banner_error_category
 ```
 
 The first nine columns are unchanged from earlier versions, in the same
 order. `service` and `service_basis` were added after them (see
 [Service names](#service-names)), then the six `banner_*` columns (see
 [Banner collection](#banner-collection)), then `scan_profile` (see
-[Scan profiles](#scan-profiles)). New columns are only ever added at the
-end. With `--discover` only, one more column follows, `host_classification`
+[Scan profiles](#scan-profiles)), then `error_category` and
+`banner_error_category` (see [Error categories](#error-categories)). New
+columns are only ever added at the end. A program that reads columns by
+position or by name keeps working; one that rejects unknown columns, or
+compares the whole header, must be updated for each added column. With `--discover` only, one more column follows, `host_classification`
 (see [Host discovery](#host-discovery)); without it the header is exactly
 the one above.
 
@@ -240,7 +246,8 @@ the one above.
   prefixed with `'`.
 - Text cells (`target`, `address`, `status`, `error_type`,
   `error_message`, `service`, `service_basis`, `banner_status`, `banner`,
-  `banner_error_type`, `banner_error_message`) are made ASCII first,
+  `banner_error_type`, `banner_error_message`, `error_category`,
+  `banner_error_category`) are made ASCII first,
   exactly like the text report:
   control, non-ASCII and invisible characters become backslash escapes
   (`\u00a0`, `\n`), and `\` itself becomes `\\`. Then, if a cell would
@@ -307,9 +314,9 @@ netsentinel --profile infrastructure --workers 4 --rate 5 10.0.0.0/28
 - Reports name the profile in every format: a `Profile:` line after the
   start and finish times in the text report (for example
   `Profile:  quick (20 built-in ports)`), a top-level `"scan_profile"` key
-  (the name, or `null` without a profile) as the last key in JSON, and the
-  last CSV column, `scan_profile` (the name, or empty). The JSON
-  `schema_version` stays `1`.
+  (the name, or `null` without a profile) right after `results` in JSON,
+  and the CSV column `scan_profile` (the name, or empty) right after the
+  banner columns. The JSON `schema_version` stays `1`.
 
 Limitations: the lists are fixed and cannot be changed, extended or loaded
 from a file. They cover a small number of commonly used ports and are not a
@@ -390,6 +397,58 @@ network or a `--timeout` that is too short (on Windows a refusal takes about
 2 s; see below). The classification is about addresses, not machines: two
 addresses of one machine are two entries, and one address can front many
 machines.
+
+### Error categories
+
+Every error in a report gets a category that says what kind of failure its
+error codes show. The category is worked out when the report is written,
+from the error information already recorded; nothing is probed or looked
+up again, and the raw error (type, message, `errno`, `winerror`) is always
+kept next to it. The message text is never used: Windows may translate it.
+
+| Category | Errors it covers | Recorded evidence used |
+|---|---|---|
+| `resolution_failed` | a target that gave no usable address | NetSentinel's `ResolutionError` |
+| `resolution_timeout` | a lookup that did not finish within `--dns-timeout` | `ResolutionTimeout` |
+| `resolution_capacity` | a lookup not started because every lookup slot was busy | `ResolutionCapacityError` |
+| `permission_denied` | this computer refused the attempt (local firewall or policy) | `EACCES`, `EPERM`, `WSAEACCES` |
+| `local_resources` | this computer ran out of sockets, buffers or memory | `EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`, `WSAEMFILE`, `WSAENOBUFS` |
+| `address_unavailable` | this computer cannot use the address or its family | `EADDRNOTAVAIL`, `EAFNOSUPPORT` and their `WSA` forms |
+| `host_unreachable` | the host was reported unreachable, possibly by a router or firewall | `EHOSTUNREACH`, `EHOSTDOWN` and their `WSA` forms |
+| `network_unreachable` | no route to the network, or a local network down | `ENETUNREACH`, `ENETDOWN` and their `WSA` forms |
+| `connection_refused` | a refused connection (in practice a banner read: refused probes are `closed` results, not errors) | `ECONNREFUSED`, `WSAECONNREFUSED` |
+| `connection_reset` | a connection reset or aborted, by the peer or on the way | `ECONNRESET`, `ECONNABORTED` and their `WSA` forms |
+| `other` | anything else: missing, unrecognised or contradictory codes | — |
+
+- **How codes are read.** Error numbers differ between systems (no route to
+  host is 113 on Linux, 65 on macOS and 10065 on Windows), so `errno` is
+  turned into its symbolic name with the running system's own table
+  (Python's `errno.errorcode`), and `winerror` with a fixed table of
+  Microsoft's Winsock numbers. If the two codes give different categories,
+  the result is `other`. Lookup errors are recognised by NetSentinel's own
+  error class name, which is never translated.
+- **Deliberately `other`.** Timeouts (a banner connection that timed out),
+  `EADDRINUSE`, `EINVAL` and any code not in the table are `other`, as is
+  an error recorded without a code. A category is never guessed.
+- **Cautious meaning.** `host_unreachable` and `network_unreachable` report
+  what the network stack was told, often by a router or firewall; they do
+  not prove that a host is down. The local categories (`permission_denied`,
+  `local_resources`, `address_unavailable`) say nothing about the target.
+- **Text:** when there is at least one error, an "Errors by cause" section
+  follows the banner section (and comes before host discovery). It counts
+  the categories of port errors, failed lookups and banner errors on
+  separate lines, then explains each category shown in one fixed sentence.
+  Reports without errors are unchanged.
+- **JSON:** each error object (`error` and `banner_error`) ends with
+  `"category"`. The top-level `error_counts` has three objects, `port`
+  (results with status `error`), `resolution` (results with status
+  `unresolved`) and `banner` (banner errors), each listing every category
+  that source can have, zeros included, in a fixed order. `port` and
+  `resolution` add up to the `error` and `unresolved` counts; a banner error
+  belongs to an `open` result, so no error is counted twice.
+- **CSV:** `error_category` (the category of the row's `error_type`, empty
+  when there is no error) and `banner_error_category` (empty when there is
+  no banner error).
 
 ### Service names
 
@@ -493,16 +552,21 @@ content is never written to the log, even with `-v`.
   unchanged.
 - **JSON:** each result has `banner_status`, `banner` (the escaped text, or
   `null`), `banner_bytes` (the number of bytes read), `banner_truncated`
-  and `banner_error` (with `errno` and `winerror`). Banner collection adds
-  no top-level key.
+  and `banner_error` (with `errno`, `winerror` and `category`). The
+  top-level `banner_interrupted` (always present, see below) is the only
+  top-level key about banners.
 - **CSV:** the six `banner_*` columns; the banner cell also gets the
-  formula guard. A banner error's `errno` and `winerror` are only in JSON.
+  formula guard. A banner error's `errno` and `winerror` are only in JSON;
+  its category is in `banner_error_category`.
 
 Ctrl+C during banner collection keeps every port result and every banner
 read so far, marks the rest `interrupted`, prints the report and exits with
 `130`. The report and the stderr message say that banner collection did not
-finish and that the port results are complete. If the scan itself is
-interrupted, no banner is read and open ports are marked `interrupted`.
+finish and that the port results are complete; in JSON, `interrupted` and
+`banner_interrupted` are both `true`. If the scan itself is interrupted, no
+banner is read, open ports are marked `interrupted` and
+`banner_interrupted` is `false`: the per-result `banner_status` is the same
+in both cases, so only `banner_interrupted` tells them apart.
 
 With `--workers` above 1 and a low `--rate`, Ctrl+C during banner
 collection may take effect only when the current wait for the rate limit

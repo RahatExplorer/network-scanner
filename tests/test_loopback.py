@@ -302,7 +302,7 @@ def test_csv_on_stdout_uses_the_platform_line_ending_once() -> None:
     assert lines[0] == (
         b"target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror,"
         b"service,service_basis,banner_status,banner,banner_bytes,banner_truncated,"
-        b"banner_error_type,banner_error_message,scan_profile"
+        b"banner_error_type,banner_error_message,scan_profile,error_category,banner_error_category"
     )
     assert lines[1].startswith(f"127.0.0.1,127.0.0.1,{closed},closed,".encode("ascii"))
     assert len(lines) == 3

@@ -729,7 +729,7 @@ def test_cli_reports_skipped_addresses_on_stderr_only(
     assert "10.0.0.3 " not in out
 
 
-def test_cli_json_report_has_no_new_fields(
+def test_cli_json_report_fields_for_a_range(
     fake_dns: Callable[..., Any], fake_network: Callable[..., Any], fixed_now: Any
 ) -> None:
     code, out, err = _cli(
@@ -747,6 +747,8 @@ def test_cli_json_report_has_no_new_fields(
         "counts",
         "results",
         "scan_profile",  # P4.2: null here, because -p was used
+        "banner_interrupted",  # P4.4
+        "error_counts",  # P4.4
     }
     assert data["scan_profile"] is None
     assert data["schema_version"] == 1
