@@ -1544,7 +1544,7 @@ CSV_HEADER = (
     "target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror,"
     "service,service_basis,"
     "banner_status,banner,banner_bytes,banner_truncated,banner_error_type,banner_error_message,"
-    "scan_profile\n"
+    "scan_profile,error_category,banner_error_category\n"  # P4.4 appended the last two
 )
 
 
@@ -1602,9 +1602,9 @@ def test_csv_report_on_stdout_lists_closed_ports(
     assert result.err == ""
     assert result.out == (
         CSV_HEADER
-        + "127.0.0.1,127.0.0.1,22,open,250.000,,,,,ssh,port,not_requested,,,,,,\n"
-        + "127.0.0.1,127.0.0.1,23,closed,250.000,,,,,,,,,,,,,\n"
-        + "127.0.0.1,127.0.0.1,81,filtered,250.000,,,,,,,,,,,,,\n"
+        + "127.0.0.1,127.0.0.1,22,open,250.000,,,,,ssh,port,not_requested,,,,,,,,\n"
+        + "127.0.0.1,127.0.0.1,23,closed,250.000,,,,,,,,,,,,,,,\n"
+        + "127.0.0.1,127.0.0.1,81,filtered,250.000,,,,,,,,,,,,,,,\n"
     )
     again = _csv_main(
         [*argv[:-1], "--show-closed", argv[-1]], net=net, fake_dns=fake_dns, fixed_now=fixed_now
@@ -1622,8 +1622,11 @@ def test_csv_report_with_unresolved_target_and_error(
     lines = result.out.splitlines()
     assert lines[0] + "\n" == CSV_HEADER
     assert lines[1].startswith("missing.test,,,unresolved,,")
+    assert lines[1].endswith(",resolution_failed,")
+    # errno 5 is EIO everywhere: not a category NetSentinel knows, so other.
     assert lines[2] == (
         '127.0.0.1,127.0.0.1,80,error,250.000,OSError,"\'=cmd|\' /C calc\'!A0, ""x""",5,,,,,,,,,,'
+        ",other,"
     )
 
 
@@ -1731,7 +1734,7 @@ def test_csv_negative_elapsed_is_written_unprefixed(
         argv, net=fake_network(), fake_dns=fake_dns, fixed_now=fixed_now, clock=clock
     )
     assert result.code == 0
-    assert result.out == CSV_HEADER + "127.0.0.1,127.0.0.1,22,closed,-250.000,,,,,,,,,,,,,\n"
+    assert result.out == CSV_HEADER + "127.0.0.1,127.0.0.1,22,closed,-250.000,,,,,,,,,,,,,,,\n"
     clock = _ListClock(10.0, 9.75)
     argv = ["-p", "22", "--format", "json", "127.0.0.1"]
     data = json.loads(
@@ -1765,7 +1768,7 @@ def test_csv_partial_report_after_ctrl_c(
     text = (work_dir / "reports" / "partial.csv").read_text(encoding="ascii")
     assert (
         text
-        == CSV_HEADER + "127.0.0.1,127.0.0.1,22,open,250.000,,,,,ssh,port,not_requested,,,,,,\n"
+        == CSV_HEADER + "127.0.0.1,127.0.0.1,22,open,250.000,,,,,ssh,port,not_requested,,,,,,,,\n"
     )  # no metadata rows
 
 
@@ -1906,7 +1909,7 @@ def test_banner_json_and_csv_reports(
     argv[argv.index("json")] = "csv"
     text = _csv_main(argv, net=net, fake_dns=fake_dns, fixed_now=fixed_now).out
     assert text.splitlines()[1] == (
-        "127.0.0.1,127.0.0.1,22,open,250.000,,,,,ssh,port,received,'=hi\\r\\n,5,false,,,"
+        "127.0.0.1,127.0.0.1,22,open,250.000,,,,,ssh,port,received,'=hi\\r\\n,5,false,,,,,"
     )
 
 
@@ -1922,7 +1925,8 @@ def test_banner_skipped_notice_when_the_connection_limit_is_used_up(
         "the limit of 1024 connections per run was reached\n"
     )
     assert (
-        result.out.splitlines()[1] == "127.0.0.1,127.0.0.1,1,open,250.000,,,,,,,skipped,,0,false,,,"
+        result.out.splitlines()[1]
+        == "127.0.0.1,127.0.0.1,1,open,250.000,,,,,,,skipped,,0,false,,,,,"
     )
     assert len(net.sockets) == 1024
 

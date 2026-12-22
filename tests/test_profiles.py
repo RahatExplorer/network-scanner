@@ -292,9 +292,15 @@ def test_text_profile_line_comes_before_the_interruption_line() -> None:
 
 
 @pytest.mark.parametrize("name", [*FROZEN, None])
-def test_json_scan_profile_is_the_last_top_level_key(name: str | None) -> None:
+def test_json_scan_profile_follows_the_results(name: str | None) -> None:
     data = to_json_obj(_summary(name))
-    assert list(data)[-1] == "scan_profile"
+    # P4.4 appended banner_interrupted and error_counts after scan_profile.
+    keys = list(data)
+    assert keys[keys.index("results") + 1 :] == [
+        "scan_profile",
+        "banner_interrupted",
+        "error_counts",
+    ]
     assert data["scan_profile"] == name
     assert data["schema_version"] == 1
     plain = to_json_obj(_summary())
@@ -304,13 +310,17 @@ def test_json_scan_profile_is_the_last_top_level_key(name: str | None) -> None:
 
 
 @pytest.mark.parametrize("name", [*FROZEN, None])
-def test_csv_scan_profile_is_the_last_column_on_every_row(name: str | None) -> None:
-    assert CSV_COLUMNS[-1] == "scan_profile"
+def test_csv_scan_profile_column_on_every_row(name: str | None) -> None:
+    # P4.4 appended error_category and banner_error_category after it.
+    column = CSV_COLUMNS.index("scan_profile")
+    assert CSV_COLUMNS[column:] == ("scan_profile", "error_category", "banner_error_category")
     rows = list(csv.reader(io.StringIO(format_csv(_summary(name)), newline="")))
-    assert rows[0][-1] == "scan_profile"
-    assert [row[-1] for row in rows[1:]] == [name or ""] * len(ROWS)
+    assert rows[0][column] == "scan_profile"
+    assert [row[column] for row in rows[1:]] == [name or ""] * len(ROWS)
     plain = list(csv.reader(io.StringIO(format_csv(_summary()), newline="")))
-    assert [row[:-1] for row in rows] == [row[:-1] for row in plain]
+    assert [row[:column] + row[column + 1 :] for row in rows] == [
+        row[:column] + row[column + 1 :] for row in plain
+    ]
 
 
 def test_empty_profile_report_still_has_the_metadata() -> None:
@@ -545,9 +555,14 @@ def test_profile_report_equals_the_explicit_report_plus_metadata(
     else:
         profile_rows = list(csv.reader(io.StringIO(chosen.out, newline="")))
         explicit_rows = list(csv.reader(io.StringIO(explicit.out, newline="")))
-        assert [row[:-1] for row in profile_rows] == [row[:-1] for row in explicit_rows]
-        assert [row[-1] for row in profile_rows[1:]] == ["quick"] * 20
-        assert [row[-1] for row in explicit_rows[1:]] == [""] * 20
+        column = CSV_COLUMNS.index("scan_profile")
+
+        def others(rows: list[list[str]]) -> list[list[str]]:
+            return [row[:column] + row[column + 1 :] for row in rows]
+
+        assert others(profile_rows) == others(explicit_rows)
+        assert [row[column] for row in profile_rows[1:]] == ["quick"] * 20
+        assert [row[column] for row in explicit_rows[1:]] == [""] * 20
         assert profile_rows[0] == explicit_rows[0] == list(CSV_COLUMNS)
 
 
@@ -741,7 +756,7 @@ def test_profile_with_banner_shares_the_connection_budget(
     status = CSV_COLUMNS.index("banner_status")
     assert sum(row[status] == "skipped" for row in rows) == 376
     assert sum(row[status] == "timeout" for row in rows) == 324
-    assert {row[-1] for row in rows} == {"common"}
+    assert {row[CSV_COLUMNS.index("scan_profile")] for row in rows} == {"common"}
 
 
 @pytest.mark.parametrize("workers", ["1", "2"])

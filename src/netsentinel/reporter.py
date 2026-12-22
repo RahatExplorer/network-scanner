@@ -25,6 +25,15 @@ classification, evidence and limitations, JSON a top-level
 ``host_discovery`` object (added after every other key), and CSV a final
 ``host_classification`` column holding the classification of each row's
 target and address. Without it every format is exactly as before.
+
+Each error also has a category (``models.ErrorCategory``), derived from its
+recorded codes or type, never from the message text. JSON error objects end
+with ``category``, a top-level ``error_counts`` counts the categories of
+port errors, failed lookups and banner errors separately, and CSV has
+``error_category`` and ``banner_error_category`` columns. The text report
+gets an "Errors by cause" section only when there are errors. JSON also has
+``banner_interrupted``, which the text report shows as its own
+"INTERRUPTED" line.
 """
 
 import csv
@@ -36,9 +45,12 @@ from typing import TextIO
 from netsentinel import __version__
 from netsentinel.errors import ReportError
 from netsentinel.models import (
+    RESOLUTION_ERROR_CATEGORIES,
     SERVICE_BASIS_PORT,
+    SOCKET_ERROR_CATEGORIES,
     BannerInfo,
     BannerStatus,
+    ErrorCategory,
     ErrorInfo,
     HostClassification,
     HostEvidence,
@@ -46,6 +58,7 @@ from netsentinel.models import (
     ScanStatus,
     ScanSummary,
     escape_bytes,
+    socket_error_category,
 )
 from netsentinel.profiles import PROFILES
 
@@ -71,6 +84,8 @@ CSV_COLUMNS = (
     "banner_error_type",
     "banner_error_message",
     "scan_profile",
+    "error_category",
+    "banner_error_category",
 )
 # The CSV columns with host discovery: one more, last.
 DISCOVERY_CSV_COLUMNS = (*CSV_COLUMNS, "host_classification")
@@ -111,6 +126,61 @@ DISCOVERY_NOTES = (
     "the probes, and the ports tested may simply be unused. A response may come",
     "from a firewall, proxy or other middlebox rather than the host itself.",
 )
+
+ERROR_HEADING = "Errors by cause (from the error codes; JSON and CSV have the raw details):"
+# Where an error happened: its key in JSON ``error_counts``, its text label
+# and the categories it can have, in report order.
+ERROR_SOURCES = (
+    ("port", "Port probes", SOCKET_ERROR_CATEGORIES),
+    ("resolution", "Name lookups", RESOLUTION_ERROR_CATEGORIES),
+    ("banner", "Banner reads", SOCKET_ERROR_CATEGORIES),
+)
+# One fixed explanation per category. They describe what was observed and
+# never claim that a host is down.
+ERROR_EXPLANATIONS: dict[ErrorCategory, tuple[str, ...]] = {
+    ErrorCategory.RESOLUTION_FAILED: (
+        "resolution_failed: the target gave no usable address; no port was tested.",
+    ),
+    ErrorCategory.RESOLUTION_TIMEOUT: (
+        "resolution_timeout: the lookup did not finish in time; no port was tested.",
+    ),
+    ErrorCategory.RESOLUTION_CAPACITY: (
+        "resolution_capacity: earlier lookups were still running, so this one was",
+        "  not started; no port was tested.",
+    ),
+    ErrorCategory.PERMISSION_DENIED: (
+        "permission_denied: this computer refused the attempt (for example a local",
+        "  firewall or policy); it says nothing about the target.",
+    ),
+    ErrorCategory.LOCAL_RESOURCES: (
+        "local_resources: this computer ran out of sockets, buffers or memory; it",
+        "  says nothing about the target.",
+    ),
+    ErrorCategory.ADDRESS_UNAVAILABLE: (
+        "address_unavailable: this computer could not use the address or its family",
+        "  (for example no IPv6 connectivity); it says nothing about the target.",
+    ),
+    ErrorCategory.HOST_UNREACHABLE: (
+        "host_unreachable: the host was reported unreachable, possibly by a router",
+        "  or firewall on the way; this does not prove the host is down.",
+    ),
+    ErrorCategory.NETWORK_UNREACHABLE: (
+        "network_unreachable: no route to the network was available, or a local",
+        "  network was down; this does not prove the host is down.",
+    ),
+    ErrorCategory.CONNECTION_REFUSED: (
+        "connection_refused: a connection was refused (for a banner read: the port",
+        "  accepted the scan's connection but refused the later one).",
+    ),
+    ErrorCategory.CONNECTION_RESET: (
+        "connection_reset: the connection was reset or aborted, by the peer or by",
+        "  something on the way.",
+    ),
+    ErrorCategory.OTHER: (
+        "other: the error codes are missing, not recognised or contradictory; see",
+        "  the raw message and codes.",
+    ),
+}
 
 
 def sanitize_ascii(text: str) -> str:
@@ -216,6 +286,44 @@ def _discovery_lines(hosts: tuple[HostEvidence, ...]) -> list[str]:
     return lines
 
 
+def error_counts(summary: ScanSummary) -> dict[str, dict[ErrorCategory, int]]:
+    """Count error categories by where the error happened.
+
+    ``port`` counts ERROR results and ``resolution`` UNRESOLVED results, so
+    their totals equal those status counts; ``banner`` counts banner errors,
+    which only OPEN results can have. No error is counted twice.
+    """
+    counts = {key: dict.fromkeys(kinds, 0) for key, _label, kinds in ERROR_SOURCES}
+    for result in summary.results:
+        category = result.error_category
+        if result.status is ScanStatus.ERROR and category is not None:
+            counts["port"][category] += 1
+        elif result.status is ScanStatus.UNRESOLVED and category is not None:
+            counts["resolution"][category] += 1
+        banner = result.banner
+        if banner is not None and banner.error is not None:
+            counts["banner"][socket_error_category(banner.error)] += 1
+    return counts
+
+
+def _error_lines(summary: ScanSummary) -> list[str]:
+    """The text report's error section, or nothing if there were no errors."""
+    counts = error_counts(summary)
+    lines: list[str] = []
+    seen: set[ErrorCategory] = set()
+    for key, label, kinds in ERROR_SOURCES:
+        present = [kind for kind in kinds if counts[key][kind]]
+        if present:
+            lines.append(
+                f"  {label}: " + ", ".join(f"{counts[key][kind]} {kind}" for kind in present)
+            )
+            seen.update(present)
+    if not lines:
+        return []
+    notes = [line for kind in ErrorCategory if kind in seen for line in ERROR_EXPLANATIONS[kind]]
+    return ["", ERROR_HEADING, *lines, *notes]
+
+
 def format_text(summary: ScanSummary, *, show_closed: bool = False) -> str:
     """Render a human-readable table. Closed ports are hidden unless requested."""
     profile = _profile(summary)
@@ -274,6 +382,7 @@ def format_text(summary: ScanSummary, *, show_closed: bool = False) -> str:
     if any(result.service is not None for result in shown):
         lines.append(SERVICE_NOTE)
     lines.extend(_banner_lines(shown))
+    lines.extend(_error_lines(summary))
     if hosts is not None:
         lines.extend(_discovery_lines(hosts))
     return "\n".join(lines) + "\n"
@@ -325,6 +434,11 @@ def to_json_obj(summary: ScanSummary) -> dict[str, object]:
         "counts": {str(status): count for status, count in summary.counts().items()},
         "results": [result.to_dict() for result in summary.results],
         "scan_profile": profile,
+        "banner_interrupted": summary.banner_interrupted,
+        "error_counts": {
+            key: {str(kind): count for kind, count in kinds.items()}
+            for key, kinds in error_counts(summary).items()
+        },
     }
     if hosts is not None:
         counts = dict.fromkeys(map(str, HostClassification), 0)
@@ -448,8 +562,17 @@ def _csv_row(
         "" if result.service is None else SERVICE_BASIS_PORT,
         *_csv_banner(result),
         profile,
+        "" if error is None else _csv_text(str(result.error_category), "error_category"),
+        _csv_banner_category(result.banner),
         *(() if classes is None else (_csv_class(result, classes),)),
     )
+
+
+def _csv_banner_category(banner: BannerInfo | None) -> str:
+    """The ``banner_error_category`` cell (the banner was checked already)."""
+    if banner is None or banner.error is None:
+        return ""
+    return _csv_text(str(socket_error_category(banner.error)), "banner_error_category")
 
 
 def _csv_class(result: ScanResult, classes: dict[tuple[str, str | None], str]) -> str:

@@ -17,6 +17,7 @@ from netsentinel.errors import ReportError
 from netsentinel.models import (
     BannerInfo,
     BannerStatus,
+    ErrorCategory,
     ErrorInfo,
     ScanResult,
     ScanStatus,
@@ -27,6 +28,8 @@ from netsentinel.reporter import (
     BANNER_HEADING,
     BANNER_INTERRUPTED_LINE,
     CSV_COLUMNS,
+    ERROR_EXPLANATIONS,
+    ERROR_HEADING,
     FORMATS,
     INTERRUPTED_LINE,
     SCHEMA_VERSION,
@@ -206,7 +209,12 @@ def test_write_report_to_stream() -> None:
     assert json.loads(stream.getvalue())["tool"] == "netsentinel"
 
 
-# --- text and JSON are unchanged (snapshots taken from 719e25c, before CSV) ------
+# --- text and JSON snapshots ---------------------------------------------------------
+# Taken from 719e25c, before CSV. Since then only additions were made: P4.4
+# appended the text "Errors by cause" section (shown because SAMPLE has
+# errors), the JSON error "category" keys and the top-level
+# "banner_interrupted" and "error_counts" keys. Every earlier line, key and
+# value is unchanged.
 
 TEXT_SNAPSHOT = (
     f"NetSentinel {__version__} - TCP connect scan\n"
@@ -224,20 +232,35 @@ TEXT_SNAPSHOT = (
     "Not shown: 1 closed (use --show-closed to list them)\n"
     "Service names are inferred from the port number only; "
     "the application on the port was not verified.\n"
+    "\n"
+    "Errors by cause (from the error codes; JSON and CSV have the raw details):\n"
+    "  Port probes: 1 host_unreachable\n"
+    "  Name lookups: 1 resolution_failed\n"
+    "resolution_failed: the target gave no usable address; no port was tested.\n"
+    "host_unreachable: the host was reported unreachable, possibly by a router\n"
+    "  or firewall on the way; this does not prove the host is down.\n"
 )
 
 JSON_SNAPSHOT_RESULTS = [
     ("localhost", "127.0.0.1", 22, "open", 1.5, None, "ssh"),
     ("localhost", "127.0.0.1", 23, "closed", 0.4, None, None),
     ("localhost", "::1", 22, "filtered", 2000.0, None, None),
-    ("localhost", "::1", 23, "error", 0.2, ("OSError", "No route to host", 113, 10065), None),
+    (
+        "localhost",
+        "::1",
+        23,
+        "error",
+        0.2,
+        ("OSError", "No route to host", 113, 10065, "host_unreachable"),
+        None,
+    ),
     (
         "missing.test",
         None,
         None,
         "unresolved",
         None,
-        ("ResolutionError", "could not resolve missing.test", None, None),
+        ("ResolutionError", "could not resolve missing.test", None, None, "resolution_failed"),
         None,
     ),
 ]
@@ -257,7 +280,8 @@ def _json_snapshot() -> str:
                 f'        "type": {value(error[0])},\n'
                 f'        "message": {value(error[1])},\n'
                 f'        "errno": {value(error[2])},\n'
-                f'        "winerror": {value(error[3])}\n'
+                f'        "winerror": {value(error[3])},\n'
+                f'        "category": {value(error[4])}\n'
                 "      }"
             )
         parts.append(
@@ -293,7 +317,36 @@ def _json_snapshot() -> str:
         '    "unresolved": 1\n'
         "  },\n"
         '  "results": [\n' + ",\n".join(parts) + "\n  ],\n"
-        '  "scan_profile": null\n'
+        '  "scan_profile": null,\n'
+        '  "banner_interrupted": false,\n'
+        '  "error_counts": {\n'
+        '    "port": {\n'
+        '      "permission_denied": 0,\n'
+        '      "local_resources": 0,\n'
+        '      "address_unavailable": 0,\n'
+        '      "host_unreachable": 1,\n'
+        '      "network_unreachable": 0,\n'
+        '      "connection_refused": 0,\n'
+        '      "connection_reset": 0,\n'
+        '      "other": 0\n'
+        "    },\n"
+        '    "resolution": {\n'
+        '      "resolution_failed": 1,\n'
+        '      "resolution_timeout": 0,\n'
+        '      "resolution_capacity": 0,\n'
+        '      "other": 0\n'
+        "    },\n"
+        '    "banner": {\n'
+        '      "permission_denied": 0,\n'
+        '      "local_resources": 0,\n'
+        '      "address_unavailable": 0,\n'
+        '      "host_unreachable": 0,\n'
+        '      "network_unreachable": 0,\n'
+        '      "connection_refused": 0,\n'
+        '      "connection_reset": 0,\n'
+        '      "other": 0\n'
+        "    }\n"
+        "  }\n"
         "}\n"
     )
 
@@ -317,7 +370,7 @@ HEADER = (
     "target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror,"
     "service,service_basis,"
     "banner_status,banner,banner_bytes,banner_truncated,banner_error_type,banner_error_message,"
-    "scan_profile\n"
+    "scan_profile,error_category,banner_error_category\n"
 )
 TEXT_COLUMNS = ("target", "address", "error_type", "error_message")
 ELAPSED_RE = re.compile(r"\A-?[0-9]+\.[0-9]{3}\Z")
@@ -336,12 +389,13 @@ def test_csv_is_a_supported_format() -> None:
 def test_csv_sample_exact_output() -> None:
     assert format_csv(SAMPLE) == (
         HEADER
-        + "localhost,127.0.0.1,22,open,1.500,,,,,ssh,port,not_requested,,,,,,\n"
-        + "localhost,127.0.0.1,23,closed,0.400,,,,,,,,,,,,,\n"
-        + "localhost,::1,22,filtered,2000.000,,,,,,,,,,,,,\n"
-        + "localhost,::1,23,error,0.200,OSError,No route to host,113,10065,,,,,,,,,\n"
+        + "localhost,127.0.0.1,22,open,1.500,,,,,ssh,port,not_requested,,,,,,,,\n"
+        + "localhost,127.0.0.1,23,closed,0.400,,,,,,,,,,,,,,,\n"
+        + "localhost,::1,22,filtered,2000.000,,,,,,,,,,,,,,,\n"
+        + "localhost,::1,23,error,0.200,OSError,No route to host,113,10065,,,,,,,,,,"
+        + "host_unreachable,\n"
         + "missing.test,,,unresolved,,ResolutionError,could not resolve missing.test,,,,"
-        + ",,,,,,,\n"
+        + ",,,,,,,,resolution_failed,\n"
     )
 
 
@@ -516,10 +570,11 @@ def test_csv_status_column_is_plain() -> None:
 
 def test_csv_empty_text_and_missing_values_are_empty_cells() -> None:
     result = ScanResult("", None, None, ScanStatus.UNRESOLVED)
-    assert format_csv(_summary(result)) == HEADER + ",,,unresolved,,,,,,,,,,,,,,\n"
+    assert format_csv(_summary(result)) == HEADER + ",,,unresolved,,,,,,,,,,,,,,,,\n"
     error = ErrorInfo("", "")
     result = ScanResult("t", None, None, ScanStatus.UNRESOLVED, None, error)
-    assert format_csv(_summary(result)) == HEADER + "t,,,unresolved,,,,,,,,,,,,,,\n"
+    # An empty error type is not a lookup error class NetSentinel knows: other.
+    assert format_csv(_summary(result)) == HEADER + "t,,,unresolved,,,,,,,,,,,,,,,other,\n"
 
 
 # --- CSV: numeric columns ------------------------------------------------------------
@@ -710,7 +765,7 @@ ORIGINAL_TOP_LEVEL_KEYS = [
     "results",
 ]
 # P4.2 appends exactly one top-level key, after every earlier one.
-TOP_LEVEL_KEYS = [*ORIGINAL_TOP_LEVEL_KEYS, "scan_profile"]
+TOP_LEVEL_KEYS = [*ORIGINAL_TOP_LEVEL_KEYS, "scan_profile", "banner_interrupted", "error_counts"]
 UNNAMED = _summary(*(dataclasses.replace(result, service=None) for result in SAMPLE.results))
 BANNER_KEYS = ["banner_status", "banner", "banner_bytes", "banner_truncated", "banner_error"]
 
@@ -776,7 +831,8 @@ def test_text_service_names_from_library_callers_are_sanitized() -> None:
     assert text.isascii()
     assert "\x1b" not in text
     assert "ssh\\x1b[2J\\r\\nFAKE  row \\u202e\\\\" in text
-    assert len(text.splitlines()) == len(format_text(SAMPLE).splitlines()) - 4
+    plain = format_text(_summary(ScanResult("t", "::1", 22, ScanStatus.OPEN, 1.0, service="ssh")))
+    assert len(text.splitlines()) == len(plain.splitlines())  # no line was injected
 
 
 @pytest.mark.parametrize(
@@ -838,7 +894,7 @@ def test_csv_keeps_service_columns_and_appends_banner_columns() -> None:
     assert CSV_COLUMNS[:9] == ORIGINAL_CSV_COLUMNS
     assert CSV_COLUMNS[9:11] == ("service", "service_basis")
     assert CSV_COLUMNS[11:17] == BANNER_CSV_COLUMNS
-    assert CSV_COLUMNS[17:] == ("scan_profile",)
+    assert CSV_COLUMNS[17:] == ("scan_profile", "error_category", "banner_error_category")
 
 
 def test_csv_banner_cells_for_each_status() -> None:
@@ -942,6 +998,7 @@ def test_json_banner_keys_follow_the_existing_keys() -> None:
         "message": "Connection refused",
         "errno": 111,
         "winerror": 10061,
+        "category": "connection_refused",
     }
 
 
@@ -967,18 +1024,23 @@ def test_json_original_values_do_not_depend_on_banners() -> None:
     assert without_banner(BANNERS) == without_banner(plain)
 
 
-def test_json_banner_interruption_adds_no_top_level_key() -> None:
-    summary = ScanSummary(START, END, BANNERS.results, interrupted=True, banner_interrupted=True)
-    data = to_json_obj(summary)
-    assert list(data) == TOP_LEVEL_KEYS
-    assert data["interrupted"] is True
+def test_json_banner_interrupted_tells_the_two_interruptions_apart() -> None:
+    # P4.4 added the key: before it, JSON could not show that the port
+    # results were complete after Ctrl+C during banner collection.
+    banner = ScanSummary(START, END, BANNERS.results, interrupted=True, banner_interrupted=True)
+    scan = ScanSummary(START, END, BANNERS.results, interrupted=True)
+    for summary, expected in ((banner, True), (scan, False), (BANNERS, False)):
+        data = to_json_obj(summary)
+        assert list(data) == TOP_LEVEL_KEYS
+        assert data["interrupted"] is summary.interrupted
+        assert data["banner_interrupted"] is expected
 
 
 def test_text_banner_section() -> None:
     lines = format_text(BANNERS).splitlines()
     start = lines.index(BANNER_HEADING)
     assert lines[start - 1] == ""
-    assert lines[start + 1 :] == [
+    assert lines[start + 1 : start + 9] == [
         "  127.0.0.1:21   received     220 ready\\r\\n",
         "  [::1]:22       received     " + "x" * TEXT_BANNER_LIMIT + "...",
         "  127.0.0.1:25   no_data",
@@ -987,6 +1049,13 @@ def test_text_banner_section() -> None:
         "  127.0.0.1:143  skipped",
         "  127.0.0.1:993  interrupted",
         BANNER_CUT_NOTE,
+    ]
+    # The banner error is explained after the banner section.
+    assert lines[start + 9 :] == [
+        "",
+        ERROR_HEADING,
+        "  Banner reads: 1 connection_refused",
+        *ERROR_EXPLANATIONS[ErrorCategory.CONNECTION_REFUSED],
     ]
     assert "not verified" in BANNER_HEADING
     assert "JSON and CSV" in BANNER_CUT_NOTE
@@ -1027,7 +1096,13 @@ def test_text_banner_section_shows_only_rows_with_banner_information() -> None:
         ScanResult("missing.test", None, None, ScanStatus.UNRESOLVED),
     )
     lines = format_text(summary).splitlines()
-    assert lines[lines.index(BANNER_HEADING) + 1 :] == ["  127.0.0.1:22  timeout"]
+    assert lines[lines.index(BANNER_HEADING) + 1 :] == [
+        "  127.0.0.1:22  timeout",
+        "",
+        ERROR_HEADING,
+        "  Name lookups: 1 other",  # an unresolved result without error information
+        *ERROR_EXPLANATIONS[ErrorCategory.OTHER],
+    ]
 
 
 def test_text_interruption_lines() -> None:
