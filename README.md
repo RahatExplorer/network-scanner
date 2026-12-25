@@ -5,13 +5,19 @@ A Python TCP network scanner built for learning cybersecurity fundamentals.
 ## Status
 
 **NetSentinel** 0.1.0 (alpha), an installable `netsentinel` package with a
-`netsentinel` command. Phases 1-3 are complete and merged:
+`netsentinel` command. Phases 1-4 are complete and merged:
 
 - Phase 1: the original script rebuilt as a package under `src/`.
 - Phase 2: hardening (stricter input validation, DNS and IPv6 safety fixes
   and boundary tests).
 - Phase 3: CIDR targets, rate limiting, bounded concurrent probing
   (`--workers`) and CSV reports.
+- Phase 4: port-based service names, opt-in banner collection, built-in
+  scan profiles, evidence-based host discovery, error categories in
+  reports, and a security review with its fixes (prompt Ctrl+C during
+  banner pacing on Windows, escaped argument errors).
+
+Phase 5 (reliability and architectural consolidation) is in progress.
 
 NetSentinel is a TCP connect scanner: it reports whether each port accepted
 a connection, and names the service conventionally used on each open port's
@@ -132,8 +138,9 @@ netsentinel [-h] [--version] [--list-profiles]
   address. Ranges are never resolved, and every address in a range,
   including skipped ones, must pass the safety policy. An address named by
   more than one range or literal is scanned once, under the first target
-  that names it. With ranges, the 1,024-probe limit counts unique addresses
-  and is checked before any range is expanded or any name is looked up.
+  that names it. The 1,024-probe limit counts the unique addresses of all
+  literal addresses and ranges, and is checked before any range is expanded
+  or any name is looked up; it is checked again once the names are resolved.
 - `--timeout` is the per-connection timeout (default 3 s, range 0.05-30 s).
 - `--dns-timeout` bounds hostname resolution (default 5 s, range 0.05-30 s).
 - `--rate` limits how many probes start per second across the whole scan
@@ -182,6 +189,15 @@ netsentinel [-h] [--version] [--list-profiles]
   them). Directories above `./reports` in an absolute path are only checked
   for containment. An existing report is only overwritten with
   `--force`. All of this is checked before scanning.
+- Report files are created readable and writable by their owner only: mode
+  `0600` on Linux and macOS, both when a new file is created and when
+  `--force` replaces one (a umask can only make it stricter). On Windows the
+  file gets the permissions it inherits from its directory.
+- If the report file cannot be written after the scan (for example the disk
+  is full, or the path was changed during the scan), the error is shown on
+  stderr and the complete report is written to stdout instead, so the
+  results are not lost. Nothing else is written to stdout. The exit code is
+  `1` (`130` if the scan was interrupted).
 - Ctrl+C during scanning prints or writes the results completed so far,
   marked as interrupted, and exits with `130`. With more than one worker no
   further probe starts, and probes already connecting are allowed to finish

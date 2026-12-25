@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import socket
+import stat
 import sys
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
@@ -585,8 +586,10 @@ def test_forced_write_failure_keeps_original_and_removes_temp_file(
         raise PermissionError(13, "Access is denied")
 
     monkeypatch.setattr(cli.os, "replace", failing_replace)
+    rendered = _record_render(monkeypatch)
     result = run(["-p", "80", "--force", "-o", "scan.txt", "127.0.0.1"])
     assert result.code == 1
+    assert rendered == [result.out]  # P5.1 F-06: the report follows on stdout
     assert "could not write report" in result.err
     assert "Access is denied" in result.err
     assert "report written to" not in result.err
@@ -995,7 +998,10 @@ def test_link_appearing_during_scan_is_caught_before_writing(
 
 
 def test_reports_root_replaced_during_scan_is_caught(
-    run: Callable[..., Run], fake_network: Callable[..., Any], work_dir: Path
+    run: Callable[..., Run],
+    fake_network: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+    work_dir: Path,
 ) -> None:
     reports = work_dir / "reports"
     reports.mkdir()
@@ -1005,9 +1011,11 @@ def test_reports_root_replaced_during_scan_is_caught(
         reports.write_text("not a directory\n", encoding="utf-8")
 
     net = _ChangeDuringScan(fake_network(), replace_with_file)
+    rendered = _record_render(monkeypatch)
     result = run(["-p", "80", "-o", "r.txt", "127.0.0.1"], net=net)
     assert result.code == 1
     assert "not a directory" in result.err
+    assert rendered == [result.out]  # P5.1 F-06: the report follows on stdout
     assert reports.read_text(encoding="utf-8") == "not a directory\n"
 
 
@@ -1026,10 +1034,19 @@ def test_partial_report_is_revalidated_too(
     )
     inner = fake_network({("127.0.0.1", 81): KeyboardInterrupt})
     net = _ChangeDuringScan(inner, lambda: links.add(sub.absolute()))
+    rendered = _record_render(monkeypatch)
     result = run(["-p", "80,81", "-o", "sub/r.txt", "127.0.0.1"], net=net)
-    assert result.code == 130
-    assert "report not written" in result.err
+    assert result.code == 130  # P5.1 F-06: an interrupted run keeps 130
+    assert result.err.splitlines() == [
+        "netsentinel: interrupted; reporting partial results",
+        "netsentinel: error: report not written: report path must not pass through a link: "
+        f"{sanitize_ascii(str(sub))}",
+        "netsentinel: writing the report to standard output instead",
+    ]
     assert list(sub.iterdir()) == []
+    # The partial report is not lost: stdout holds exactly the rendered report, nothing else.
+    assert rendered == [result.out]
+    assert "INTERRUPTED: partial results" in result.out
 
 
 @pytest.mark.windows
@@ -1062,10 +1079,28 @@ def test_write_failure_after_scan_exit_1(
         raise PermissionError(13, "Permission denied")
 
     monkeypatch.setattr(builtins, "open", failing_open)
+    rendered = _record_render(monkeypatch)
     result = run(["-p", "80", "-o", "report.txt", "127.0.0.1"])
     assert result.code == 1
     assert "could not write report" in result.err
     assert "Permission denied" in result.err
+    # P5.1 F-06: the results are not lost; the report follows on stdout.
+    assert rendered == [result.out]
+    assert "NetSentinel" in result.out
+
+
+def _record_render(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record every report ``cli.render`` returns, exactly as returned."""
+    rendered: list[str] = []
+    real_render = cli.render
+
+    def recording_render(*args: Any, **kwargs: Any) -> str:
+        text = real_render(*args, **kwargs)
+        rendered.append(text)
+        return text
+
+    monkeypatch.setattr(cli, "render", recording_render)
+    return rendered
 
 
 def test_single_label_hostname_rejected_by_cli(
@@ -1860,6 +1895,7 @@ def test_csv_invalid_error_code_exits_1_without_a_file(
     assert (
         result.err == "netsentinel: error: cannot write CSV report: errno is not a whole number\n"
     )
+    assert result.out == ""  # no report was rendered, so there is nothing to fall back to
     assert not (work_dir / "reports").exists()
     assert run(["-p", "80", "--format", "json", "127.0.0.1"], net=net).code == 0
 
@@ -2073,3 +2109,192 @@ def test_ctrl_c_during_the_scan_with_banner_keeps_the_original_message(
     data = json.loads(result.out)
     assert data["interrupted"] is True
     assert [r["banner_status"] for r in data["results"]] == ["interrupted"]
+
+
+# --- P5.1 F-06: a report that cannot be written falls back to stdout ----------
+
+
+def test_report_write_failure_shows_the_error_then_the_whole_report_on_stdout(
+    run: Callable[..., Run], monkeypatch: pytest.MonkeyPatch, work_dir: Path
+) -> None:
+    def failing_open(*_args: Any, **_kwargs: Any) -> Any:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(builtins, "open", failing_open)
+    rendered = _record_render(monkeypatch)
+    result = run(["-p", "80", "--format", "json", "-o", "r.json", "127.0.0.1"])
+    target = work_dir / "reports" / "r.json"
+    assert result.code == 1
+    assert result.err == (
+        f"netsentinel: error: could not write report to {sanitize_ascii(str(target))}: "
+        "Permission denied\n"
+        "netsentinel: writing the report to standard output instead\n"
+    )
+    # stdout holds exactly the report that would have been written: nothing else.
+    assert rendered == [result.out]
+    assert json.loads(result.out)["tool"] == "netsentinel"
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("fmt", ["text", "csv"])
+def test_report_fallback_keeps_every_format_byte_for_byte(
+    run: Callable[..., Run], monkeypatch: pytest.MonkeyPatch, fmt: str
+) -> None:
+    monkeypatch.setattr(builtins, "open", _raise_os_error)
+    rendered = _record_render(monkeypatch)
+    result = run(["-p", "80", "--format", fmt, "-o", "r.out", "127.0.0.1"])
+    assert result.code == 1
+    assert rendered == [result.out]
+    assert result.out.isascii()
+
+
+def test_report_rechecked_and_refused_at_write_time_falls_back_too(
+    run: Callable[..., Run],
+    fake_network: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+    work_dir: Path,
+) -> None:
+    (work_dir / "reports").mkdir()
+    target = work_dir / "reports" / "race.txt"
+
+    def create_target() -> None:
+        target.write_text("created by someone else\n", encoding="utf-8")
+
+    rendered = _record_render(monkeypatch)
+    result = run(
+        ["-p", "80", "-o", "race.txt", "127.0.0.1"],
+        net=_ChangeDuringScan(fake_network(), create_target),
+    )
+    assert result.code == 1
+    assert result.err.splitlines() == [
+        f"netsentinel: error: report not written: report {sanitize_ascii(str(target))} "
+        "already exists; use --force to overwrite",
+        "netsentinel: writing the report to standard output instead",
+    ]
+    assert rendered == [result.out]
+    assert target.read_text(encoding="utf-8") == "created by someone else\n"
+
+
+class _BrokenStdout(io.StringIO):
+    """A stdout whose every write fails, like a closed pipe."""
+
+    def write(self, _text: str) -> int:
+        raise BrokenPipeError(32, "Broken pipe")
+
+
+@pytest.mark.parametrize("stdout_kind", ["broken-pipe", "closed"])
+def test_stdout_failure_after_report_failure_reports_both_errors_in_order(
+    fake_dns: Callable[..., Any],
+    fake_network: Callable[..., Any],
+    fixed_now: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    stdout_kind: str,
+) -> None:
+    monkeypatch.setattr(builtins, "open", _raise_os_error)
+    out: io.StringIO = _BrokenStdout()
+    if stdout_kind == "closed":
+        out = io.StringIO()
+        out.close()
+    err = io.StringIO()
+    deps = ScanDeps(getaddrinfo=fake_dns(), socket_factory=fake_network(), now=fixed_now)
+    code = cli.main(["-p", "80", "-o", "r.txt", "127.0.0.1"], stdout=out, stderr=err, deps=deps)
+    lines = err.getvalue().splitlines()
+    assert code == 1
+    assert len(lines) == 3
+    assert lines[0].startswith("netsentinel: error: could not write report to ")
+    assert lines[0].endswith(": Access is denied")  # the original error, first and intact
+    assert lines[1] == "netsentinel: writing the report to standard output instead"
+    assert lines[2].startswith(
+        "netsentinel: error: could not write the report to standard output either: "
+    )
+    assert "Traceback" not in err.getvalue()
+    assert "internal error" not in err.getvalue()
+
+
+def test_successful_report_write_still_leaves_stdout_empty(
+    run: Callable[..., Run], work_dir: Path
+) -> None:
+    result = run(["-p", "80", "-o", "ok.txt", "127.0.0.1"])
+    assert result.code == 0
+    assert result.out == ""
+    _assert_reported_destination(result.err, work_dir / "reports" / "ok.txt")
+
+
+# --- P5.1 F-05: report files are owner-only on POSIX ------------------------------
+
+
+def test_report_file_mode_is_owner_only() -> None:
+    assert cli.REPORT_FILE_MODE == 0o600
+
+
+def test_exclusive_report_creation_asks_for_the_owner_only_mode(
+    run: Callable[..., Run], monkeypatch: pytest.MonkeyPatch, work_dir: Path
+) -> None:
+    """The mode is requested on every platform; POSIX enforces it."""
+    calls: list[tuple[str, int]] = []
+    real_open = os.open
+
+    def recording_open(path: Any, flags: int, mode: int = 0o777, **kwargs: Any) -> int:
+        calls.append((os.fspath(path), mode))
+        return real_open(path, flags, mode, **kwargs)
+
+    monkeypatch.setattr(cli.os, "open", recording_open)
+    result = run(["-p", "80", "-o", "mode.txt", "127.0.0.1"])
+    assert result.code == 0
+    target = work_dir / "reports" / "mode.txt"
+    # Only the report's own creation matters; os.open is the process-wide function.
+    assert [mode for path, mode in calls if Path(path) == target] == [0o600]
+    assert "NetSentinel" in target.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+@pytest.mark.parametrize("umask", [0o000, 0o022, 0o077])
+@pytest.mark.parametrize("force", [False, True], ids=["create", "force-replace"])
+def test_report_files_are_0600_on_posix_on_both_write_paths(
+    run: Callable[..., Run], work_dir: Path, umask: int, force: bool
+) -> None:
+    reports = work_dir / "reports"
+    reports.mkdir()
+    target = reports / "r.txt"
+    if force:
+        target.write_text("old report\n", encoding="utf-8")
+        target.chmod(0o644)
+    previous = os.umask(umask)
+    try:
+        result = run(["-p", "80", *(["--force"] if force else []), "-o", "r.txt", "127.0.0.1"])
+    finally:
+        os.umask(previous)
+    assert result.code == 0
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert "NetSentinel" in target.read_text(encoding="utf-8")
+    assert sorted(p.name for p in reports.iterdir()) == ["r.txt"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_report_in_a_newly_created_reports_dir_is_0600_on_posix(
+    run: Callable[..., Run], work_dir: Path
+) -> None:
+    previous = os.umask(0o022)
+    try:
+        result = run(["-p", "80", "--format", "csv", "-o", "new.csv", "127.0.0.1"])
+    finally:
+        os.umask(previous)
+    assert result.code == 0
+    assert stat.S_IMODE((work_dir / "reports" / "new.csv").stat().st_mode) == 0o600
+
+
+@pytest.mark.windows
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows file attributes")
+@pytest.mark.parametrize("force", [False, True], ids=["create", "force-replace"])
+def test_report_files_stay_ordinary_writable_files_on_windows(
+    run: Callable[..., Run], work_dir: Path, force: bool
+) -> None:
+    reports = work_dir / "reports"
+    reports.mkdir()
+    target = reports / "w.txt"
+    if force:
+        target.write_text("old report\n", encoding="utf-8")
+    result = run(["-p", "80", *(["--force"] if force else []), "-o", "w.txt", "127.0.0.1"])
+    assert result.code == 0
+    assert not target.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY
+    assert os.access(target, os.W_OK)

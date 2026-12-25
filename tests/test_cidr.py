@@ -515,15 +515,88 @@ def test_the_limit_is_checked_again_after_dns(fake_dns: Callable[..., Any]) -> N
     assert dns.hosts == ["big.test"]
 
 
-def test_without_ranges_the_limit_is_checked_only_after_dns_as_before(
+def test_a_limit_only_the_dns_answers_exceed_is_checked_after_dns(
     fake_dns: Callable[..., Any],
 ) -> None:
-    # Unchanged from 095d43d: no early check, so DNS runs first.
+    # The literal alone needs 1000 probes, within the limit: only the DNS
+    # answer takes the scan over it, so the lookup has to run first.
     dns = fake_dns({"a.test": ["10.0.9.1"]})
     ports = tuple(range(1, 1001))
     with pytest.raises(ValidationError, match="scan would need 2000 probes"):
         _plan(["10.0.0.1", "a.test"], ports, dns=dns)
     assert dns.hosts == ["a.test"]
+
+
+# --- P5.1 A-01: literal addresses are counted before any lookup, ranges or not ---
+
+
+@pytest.mark.parametrize(
+    "literals",
+    [
+        ["10.0.0.1", "10.0.0.2"],
+        ["fd00::1", "fd00::2"],
+        ["10.0.0.1", "::ffff:10.0.0.2"],  # an IPv4-mapped literal counts as its IPv4 address
+    ],
+)
+def test_literals_alone_over_the_limit_are_refused_before_any_lookup(
+    fake_dns: Callable[..., Any], literals: list[str]
+) -> None:
+    dns = fake_dns({"a.test": ["10.0.9.1"], "b.test": ["10.0.9.2"]})
+    deps = ScanDeps(getaddrinfo=dns, socket_factory=_NoSockets())
+    ports = tuple(range(1, 1001))
+    with pytest.raises(
+        ValidationError,
+        match=r"^scan would need at least 2000 probes; the maximum is 1024$",
+    ):
+        _plan([*literals, "a.test", "b.test"], ports, deps=deps)
+    assert dns.calls == []
+
+
+def test_literal_only_scan_over_the_limit_keeps_its_exact_message(
+    fake_dns: Callable[..., Any],
+) -> None:
+    # No hostname: the count is exact, so the message has no "at least",
+    # exactly as when the limit was only checked after DNS.
+    dns = fake_dns()
+    deps = ScanDeps(getaddrinfo=dns, socket_factory=_NoSockets())
+    with pytest.raises(
+        ValidationError, match=r"^scan would need 2048 probes; the maximum is 1024$"
+    ):
+        _plan(["10.0.0.1", "10.0.0.2"], tuple(range(1, 1025)), deps=deps)
+    assert dns.calls == []
+
+
+def test_duplicate_literals_are_counted_once_by_the_early_check(
+    fake_dns: Callable[..., Any],
+) -> None:
+    # Two spellings of one address: 1024 probes, exactly at the limit.
+    plan = _plan(["10.0.0.1", "::ffff:10.0.0.1"], tuple(range(1, 1025)), dns=fake_dns())
+    assert plan.total_probes == MAX_TOTAL_PROBES
+    assert _layout(plan) == [("10.0.0.1", ["10.0.0.1"])]
+
+
+def test_literal_limit_is_refused_before_the_safety_policy_as_ranges_are(
+    fake_dns: Callable[..., Any],
+) -> None:
+    # The same order as with ranges: an oversized request is a usage error
+    # whether or not its addresses would pass the policy.
+    ports = tuple(range(1, 1001))
+    for targets in (["8.8.8.8", "9.9.9.9"], ["8.8.8.0/31"]):
+        with pytest.raises(ValidationError, match=r"^scan would need 2000 probes;"):
+            _plan(targets, ports, dns=fake_dns())
+
+
+def test_literal_limit_via_cli_exits_2_without_dns_or_sockets(
+    fake_dns: Callable[..., Any], fake_network: Callable[..., Any], fixed_now: Any
+) -> None:
+    dns = fake_dns({"a.test": ["10.0.9.1"]})
+    net = fake_network()
+    code, out, err = _cli(["-p", "1-1000", "127.0.0.1", "127.0.0.2", "a.test"], dns, net, fixed_now)
+    assert code == 2
+    assert out == ""
+    assert err == "netsentinel: error: scan would need at least 2000 probes; the maximum is 1024\n"
+    assert dns.calls == []
+    assert net.connects == []
 
 
 # --- -4 / -6 ----------------------------------------------------------------

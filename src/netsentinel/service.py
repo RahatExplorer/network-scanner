@@ -2,11 +2,11 @@
 
 Order is a security property:
 
-1. Every target is parsed (and de-duplicated) before any DNS lookup. When
-   CIDR ranges are present, the unique addresses of all ranges and literals
-   are counted without expanding anything and checked against the probe
-   limit; only then are the ranges expanded (in input order, ascending
-   within a range, first label wins).
+1. Every target is parsed (and de-duplicated) before any DNS lookup. The
+   unique addresses of all ranges and literals are counted without
+   expanding anything and checked against the probe limit; only then are
+   any ranges expanded (in input order, ascending within a range, first
+   label wins).
 2. Every hostname is resolved exactly once, for both IPv4 and IPv6. Ranges
    are never resolved.
 3. Every DNS answer of every target, and every address of every range
@@ -311,13 +311,15 @@ def _expand_specs(
 ) -> tuple[tuple[_Entry, ...], tuple[SkippedAddress, ...]]:
     """Step 1, continued: check the limit, then expand CIDR ranges in input order.
 
-    Without ranges the targets pass through unchanged. With ranges, an
+    The limit is checked first for every scan, so literal addresses and
+    ranges that alone need too many probes are refused before any lookup.
+    Without ranges the targets then pass through unchanged. With ranges, an
     address already taken by an earlier literal or range is not scanned
     again (the first label wins); hostnames are never merged with them.
     """
+    _check_fixed_probes(specs, ports)
     if not any(isinstance(spec, _NETWORK_TYPES) for _label, spec in specs):
         return tuple(_Entry(label, spec) for label, spec in specs), ()
-    _check_fixed_probes(specs, ports)
     seen: set[IPAddress] = set()
     entries: list[_Entry] = []
     skipped: list[SkippedAddress] = []

@@ -451,6 +451,18 @@ def _check_report_on_disk(root: Path, candidate: Path, *, force: bool) -> Path:
     return candidate
 
 
+# Report files are readable and writable by their owner only. On POSIX they
+# are created with this mode (a umask can only remove further bits); on
+# Windows the mode only controls the read-only flag, and access follows the
+# directory's inherited permissions.
+REPORT_FILE_MODE: Final = 0o600
+
+
+def _create_owner_only(path: str, flags: int) -> int:
+    """``open`` opener: create the report file with ``REPORT_FILE_MODE``."""
+    return os.open(path, flags, REPORT_FILE_MODE)
+
+
 def _write_report(raw: str, text: str, *, reports_dir: Path, force: bool) -> Path:
     """Create the reports directory if needed, re-check the path, then write.
 
@@ -461,7 +473,9 @@ def _write_report(raw: str, text: str, *, reports_dir: Path, force: bool) -> Pat
     handle-relative file APIs, which the standard library does not offer on
     Windows. The final file is never followed if it is a link: without
     ``force`` it is created exclusively, with ``force`` it is replaced
-    atomically from a temporary file in the same directory.
+    atomically from a temporary file in the same directory. Either way the
+    new file is created with ``REPORT_FILE_MODE`` (``mkstemp`` uses the same
+    mode for the temporary file).
 
     Raises:
         ReportError: if the directory cannot be created, the path no longer
@@ -481,7 +495,9 @@ def _write_report(raw: str, text: str, *, reports_dir: Path, force: bool) -> Pat
         raise ReportError(f"report not written: {exc}") from exc
     try:
         if not force:
-            with open(path, "x", encoding="utf-8", newline="\n") as handle:
+            with open(
+                path, "x", encoding="utf-8", newline="\n", opener=_create_owner_only
+            ) as handle:
                 handle.write(text)
             return path
         fd, temp_name = tempfile.mkstemp(prefix=".netsentinel-", suffix=".tmp", dir=path.parent)
@@ -526,14 +542,35 @@ def _emit(
     args: argparse.Namespace,
     out: TextIO,
     err: TextIO,
-) -> None:
+) -> bool:
+    """Render the report and print it, or write it to ``-o FILE``.
+
+    Returns ``False`` if the report file could not be written. The results
+    are not lost then: the error is shown on stderr and the same report
+    follows on stdout, with nothing else written there. If stdout fails
+    too, that is reported as a second error after the first.
+
+    Raises:
+        ReportError: the report could not be rendered (nothing is written).
+    """
     _report_skipped(summary, err)
     report = render(summary, args.format, show_closed=args.show_closed)
     if args.output is None:
         out.write(report)
-        return
-    path = _write_report(args.output, report, reports_dir=Path(REPORTS_DIR), force=args.force)
+        return True
+    try:
+        path = _write_report(args.output, report, reports_dir=Path(REPORTS_DIR), force=args.force)
+    except ReportError as exc:
+        _error(err, str(exc))
+        _notice(err, "writing the report to standard output instead")
+        try:
+            out.write(report)
+            out.flush()
+        except (OSError, ValueError) as stdout_exc:
+            _error(err, f"could not write the report to standard output either: {stdout_exc}")
+        return False
     err.write(f"{PROG}: report written to {sanitize_ascii(str(path))}\n")
+    return True
 
 
 # Maps each error class to its documented exit code in one place.
@@ -596,9 +633,10 @@ def main(  # noqa: PLR0911, PLR0912
                 _emit(interrupted.summary, args, out, err)
             except NetSentinelError as exc:
                 _error(err, str(exc))
+            # Still 130 if the report file failed: the interruption is the
+            # documented outcome of the run, and the report is on stdout.
             return EXIT_INTERRUPTED
-        _emit(summary, args, out, err)
-        return EXIT_OK
+        return EXIT_OK if _emit(summary, args, out, err) else EXIT_INTERNAL_ERROR
     except ValidationError as exc:
         _error(err, str(exc))
         return EXIT_USAGE
