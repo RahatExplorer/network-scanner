@@ -1,0 +1,270 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/RahatExplorer/network-scanner/report.schema.json",
+  "title": "NetSentinel JSON report, schema_version 1",
+  "description": "The JSON report written by `netsentinel --format json`. This schema is strict: it describes exactly the keys NetSentinel writes today, so NetSentinel's own tests notice any change. Within schema_version 1 new keys may still be added (this schema is then updated); consumers should ignore keys they do not know. Removing, renaming or redefining a key increases schema_version.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "tool",
+    "version",
+    "started_at",
+    "finished_at",
+    "interrupted",
+    "counts",
+    "results",
+    "scan_profile",
+    "banner_interrupted",
+    "error_counts"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "description": "The report format version. Increased only by an incompatible change.",
+      "const": 1
+    },
+    "tool": {"const": "netsentinel"},
+    "version": {
+      "description": "The NetSentinel version that wrote the report.",
+      "type": "string",
+      "pattern": "^[0-9]+(\\.[0-9]+)*[0-9A-Za-z.+-]*$"
+    },
+    "started_at": {"$ref": "#/$defs/timestamp"},
+    "finished_at": {"$ref": "#/$defs/timestamp"},
+    "interrupted": {
+      "description": "True if the run was interrupted (Ctrl+C): the results are partial.",
+      "type": "boolean"
+    },
+    "counts": {
+      "description": "How many results have each status.",
+      "type": "object",
+      "required": ["open", "closed", "filtered", "error", "unresolved"],
+      "additionalProperties": false,
+      "properties": {
+        "open": {"$ref": "#/$defs/count"},
+        "closed": {"$ref": "#/$defs/count"},
+        "filtered": {"$ref": "#/$defs/count"},
+        "error": {"$ref": "#/$defs/count"},
+        "unresolved": {"$ref": "#/$defs/count"}
+      }
+    },
+    "results": {
+      "description": "One entry per probe (target, address, port) and per unresolved target, in scan order.",
+      "type": "array",
+      "items": {"$ref": "#/$defs/result"}
+    },
+    "scan_profile": {
+      "description": "The built-in profile whose ports were scanned, or null when the ports were given with -p.",
+      "enum": ["quick", "web", "common", "infrastructure", null]
+    },
+    "banner_interrupted": {
+      "description": "True if the run was interrupted during banner collection, after every port had been scanned. Only ever true together with interrupted.",
+      "type": "boolean"
+    },
+    "error_counts": {
+      "description": "Error categories counted by where the error happened.",
+      "type": "object",
+      "required": ["port", "resolution", "banner"],
+      "additionalProperties": false,
+      "properties": {
+        "port": {"$ref": "#/$defs/socketCategoryCounts"},
+        "resolution": {
+          "type": "object",
+          "required": ["resolution_failed", "resolution_timeout", "resolution_capacity", "other"],
+          "additionalProperties": false,
+          "properties": {
+            "resolution_failed": {"$ref": "#/$defs/count"},
+            "resolution_timeout": {"$ref": "#/$defs/count"},
+            "resolution_capacity": {"$ref": "#/$defs/count"},
+            "other": {"$ref": "#/$defs/count"}
+          }
+        },
+        "banner": {"$ref": "#/$defs/socketCategoryCounts"}
+      }
+    },
+    "host_discovery": {
+      "description": "Present only with --discover: TCP evidence per scanned address, derived from the results above.",
+      "type": "object",
+      "required": ["counts", "hosts"],
+      "additionalProperties": false,
+      "properties": {
+        "counts": {
+          "type": "object",
+          "required": [
+            "tcp_responsive",
+            "tcp_response_observed",
+            "no_response_observed",
+            "inconclusive"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "tcp_responsive": {"$ref": "#/$defs/count"},
+            "tcp_response_observed": {"$ref": "#/$defs/count"},
+            "no_response_observed": {"$ref": "#/$defs/count"},
+            "inconclusive": {"$ref": "#/$defs/count"}
+          }
+        },
+        "hosts": {"type": "array", "items": {"$ref": "#/$defs/host"}}
+      }
+    }
+  },
+  "$defs": {
+    "count": {"type": "integer", "minimum": 0},
+    "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+    "timestamp": {
+      "description": "An ISO 8601 date and time as written by Python's datetime.isoformat(); NetSentinel writes UTC (+00:00).",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{6})?([+-][0-9]{2}:[0-9]{2})?$"
+    },
+    "errorCategory": {
+      "enum": [
+        "resolution_failed",
+        "resolution_timeout",
+        "resolution_capacity",
+        "permission_denied",
+        "local_resources",
+        "address_unavailable",
+        "host_unreachable",
+        "network_unreachable",
+        "connection_refused",
+        "connection_reset",
+        "other"
+      ]
+    },
+    "socketCategoryCounts": {
+      "type": "object",
+      "required": [
+        "permission_denied",
+        "local_resources",
+        "address_unavailable",
+        "host_unreachable",
+        "network_unreachable",
+        "connection_refused",
+        "connection_reset",
+        "other"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "permission_denied": {"$ref": "#/$defs/count"},
+        "local_resources": {"$ref": "#/$defs/count"},
+        "address_unavailable": {"$ref": "#/$defs/count"},
+        "host_unreachable": {"$ref": "#/$defs/count"},
+        "network_unreachable": {"$ref": "#/$defs/count"},
+        "connection_refused": {"$ref": "#/$defs/count"},
+        "connection_reset": {"$ref": "#/$defs/count"},
+        "other": {"$ref": "#/$defs/count"}
+      }
+    },
+    "error": {
+      "description": "An operating-system or lookup error: its recorded fields, then the derived category. errno numbers are those of the system that ran the scan.",
+      "type": "object",
+      "required": ["type", "message", "errno", "winerror", "category"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"type": "string"},
+        "message": {"type": "string"},
+        "errno": {"type": ["integer", "null"]},
+        "winerror": {"type": ["integer", "null"]},
+        "category": {"$ref": "#/$defs/errorCategory"}
+      }
+    },
+    "result": {
+      "type": "object",
+      "required": [
+        "target",
+        "address",
+        "port",
+        "status",
+        "elapsed_ms",
+        "error",
+        "service",
+        "service_basis",
+        "banner_status",
+        "banner",
+        "banner_bytes",
+        "banner_truncated",
+        "banner_error"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "target": {"type": "string", "minLength": 1},
+        "address": {"type": ["string", "null"]},
+        "port": {"anyOf": [{"$ref": "#/$defs/port"}, {"type": "null"}]},
+        "status": {"enum": ["open", "closed", "filtered", "error", "unresolved"]},
+        "elapsed_ms": {
+          "description": "Milliseconds from the start of the probe, rounded to 3 decimals; null for an unresolved target.",
+          "type": ["number", "null"]
+        },
+        "error": {"anyOf": [{"$ref": "#/$defs/error"}, {"type": "null"}]},
+        "service": {
+          "description": "The service conventionally used on the port number; inferred, never verified.",
+          "type": ["string", "null"]
+        },
+        "service_basis": {"enum": ["port", null]},
+        "banner_status": {
+          "enum": [
+            "received",
+            "no_data",
+            "timeout",
+            "error",
+            "skipped",
+            "interrupted",
+            "not_requested",
+            null
+          ]
+        },
+        "banner": {
+          "description": "The bytes the service sent, escaped to printable ASCII (backslash doubled, other bytes as \\xNN, \\r, \\n or \\t).",
+          "anyOf": [{"type": "string", "pattern": "^[ -~]+$"}, {"type": "null"}]
+        },
+        "banner_bytes": {"anyOf": [{"$ref": "#/$defs/count"}, {"type": "null"}]},
+        "banner_truncated": {"type": ["boolean", "null"]},
+        "banner_error": {"anyOf": [{"$ref": "#/$defs/error"}, {"type": "null"}]}
+      }
+    },
+    "host": {
+      "type": "object",
+      "required": [
+        "target",
+        "address",
+        "classification",
+        "ports_planned",
+        "ports_tested",
+        "open",
+        "closed",
+        "filtered",
+        "error",
+        "not_tested",
+        "open_ports",
+        "complete",
+        "gaps"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "target": {"type": "string", "minLength": 1},
+        "address": {"type": ["string", "null"]},
+        "classification": {
+          "enum": [
+            "tcp_responsive",
+            "tcp_response_observed",
+            "no_response_observed",
+            "inconclusive"
+          ]
+        },
+        "ports_planned": {"type": "integer", "minimum": 1},
+        "ports_tested": {"$ref": "#/$defs/count"},
+        "open": {"$ref": "#/$defs/count"},
+        "closed": {"$ref": "#/$defs/count"},
+        "filtered": {"$ref": "#/$defs/count"},
+        "error": {"$ref": "#/$defs/count"},
+        "not_tested": {"$ref": "#/$defs/count"},
+        "open_ports": {"type": "array", "items": {"$ref": "#/$defs/port"}},
+        "complete": {"type": "boolean"},
+        "gaps": {
+          "type": "array",
+          "items": {"enum": ["unresolved", "probe_error", "not_tested"]}
+        }
+      }
+    }
+  }
+}

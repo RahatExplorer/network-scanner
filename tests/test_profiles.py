@@ -11,6 +11,7 @@ import dataclasses
 import io
 import itertools
 import json
+import math
 import socket
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -701,7 +702,23 @@ def test_profile_passes_workers_and_rate_through_unchanged(
     assert data["scan_profile"] == "infrastructure"
     assert [r["port"] for r in data["results"]] == FROZEN["infrastructure"]
     assert [r["port"] for r in data["results"] if r["status"] == "open"] == [22, 6379]
-    assert json.loads(explicit.out)["results"] == data["results"]
+    explicit_results = json.loads(explicit.out)["results"]
+    # The fake clock is one +0.25 s counter shared by the 4 worker threads, so a
+    # probe's elapsed_ms also counts other threads' reads in between: a multiple
+    # of 250 that depends on thread scheduling (CI run #30 saw 1250.0 vs 250.0).
+    # Every other field is deterministic and must be identical.
+    assert _without_elapsed(explicit_results) == _without_elapsed(data["results"])
+    for results in (data["results"], explicit_results):
+        for elapsed in (r["elapsed_ms"] for r in results):
+            assert type(elapsed) is float
+            assert math.isfinite(elapsed)
+            assert elapsed >= 250.0
+            assert elapsed % 250.0 == 0.0
+
+
+def _without_elapsed(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    assert all("elapsed_ms" in r for r in results)
+    return [{key: value for key, value in r.items() if key != "elapsed_ms"} for r in results]
 
 
 @pytest.mark.parametrize("workers", [1, 4])

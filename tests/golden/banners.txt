@@ -1,0 +1,33 @@
+NetSentinel 0.0.0 - TCP connect scan
+Started:  2026-01-01T00:00:00+00:00
+Finished: 2026-01-01T00:00:03+00:00
+
+TARGET     ADDRESS    PORT  STATUS  SERVICE  DETAIL
+localhost  127.0.0.1  21    open    ftp
+localhost  127.0.0.1  22    open    ssh
+localhost  127.0.0.1  25    open    smtp
+localhost  127.0.0.1  80    open    http
+localhost  127.0.0.1  110   open    pop3
+localhost  127.0.0.1  143   open    imap
+localhost  127.0.0.1  3306  open    mysql
+localhost  127.0.0.1  5900  open    vnc
+
+Summary: 8 open, 1 closed, 0 filtered, 0 error, 0 unresolved (9 results)
+Not shown: 1 closed (use --show-closed to list them)
+Service names are inferred from the port number only; the application on the port was not verified.
+
+Banners (data each service sent after a new connection; not verified):
+  127.0.0.1:21    received  220 (vsFTPd 3.0.5)\r\n
+  127.0.0.1:22    received  SSH-2.0-OpenSSH_9.6\r\n
+  127.0.0.1:25    received  =cmd|' /C calc'!A0\x1b[31m\r\n
+  127.0.0.1:80    timeout
+  127.0.0.1:110   no_data
+  127.0.0.1:143   error
+  127.0.0.1:3306  received  5.7.44-log\x00\\\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8fBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB...
+  127.0.0.1:5900  skipped
+Banners longer than 100 bytes are shortened here; the JSON and CSV reports have them in full.
+
+Errors by cause (from the error codes; JSON and CSV have the raw details):
+  Banner reads: 1 connection_reset
+connection_reset: the connection was reset or aborted, by the peer or by
+  something on the way.

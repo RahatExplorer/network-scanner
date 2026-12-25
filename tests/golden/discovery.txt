@@ -1,0 +1,39 @@
+NetSentinel 0.0.0 - TCP connect scan
+Started:  2026-01-01T00:00:00+00:00
+Finished: 2026-01-01T00:00:03+00:00
+
+TARGET        ADDRESS   PORT  STATUS      SERVICE  DETAIL
+10.0.0.0/30   10.0.0.1  22    open        ssh
+fd00::/127    fd00::    22    filtered
+fd00::/127    fd00::    80    filtered
+fd00::/127    fd00::1   22    error                Permission denied [winerror 10013]
+fd00::/127    fd00::1   80    filtered
+lost.example  -         -     unresolved           could not resolve lost.example: Name or service not known
+
+Summary: 1 open, 3 closed, 3 filtered, 1 error, 1 unresolved (9 results)
+Not shown: 3 closed (use --show-closed to list them)
+Service names are inferred from the port number only; the application on the port was not verified.
+
+Errors by cause (from the error codes; JSON and CSV have the raw details):
+  Port probes: 1 permission_denied
+  Name lookups: 1 resolution_failed
+resolution_failed: the target gave no usable address; no port was tested.
+permission_denied: this computer refused the attempt (for example a local
+  firewall or policy); it says nothing about the target.
+
+Host discovery (from the TCP results above; no other probes were sent):
+TARGET        ADDRESS   CLASSIFICATION         EVIDENCE
+10.0.0.0/30   10.0.0.1  tcp_responsive         1 open (22), 1 closed; 2/2 ports tested
+10.0.0.0/30   10.0.0.2  tcp_response_observed  2 closed; 2/2 ports tested
+fd00::/127    fd00::    no_response_observed   2 filtered; 2/2 ports tested
+fd00::/127    fd00::1   inconclusive           1 filtered, 1 error; 2/2 ports tested; incomplete: probe_error
+lost.example  -         inconclusive           target not resolved; no port tested
+Hosts: 1 tcp_responsive, 1 tcp_response_observed, 1 no_response_observed, 2 inconclusive (5 addresses)
+tcp_responsive: a TCP connection was accepted on at least one tested port.
+tcp_response_observed: a tested port refused the connection; none accepted it.
+no_response_observed: every tested port timed out.
+inconclusive: no response was seen, and errors, untested ports or a
+  failed lookup leave the evidence incomplete.
+TCP silence does not prove a host is offline or absent: a firewall can drop
+the probes, and the ports tested may simply be unused. A response may come
+from a firewall, proxy or other middlebox rather than the host itself.

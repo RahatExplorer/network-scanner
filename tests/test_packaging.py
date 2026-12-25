@@ -216,6 +216,7 @@ def test_wheel_contents(dist: Dist) -> None:
     )
     assert names == expected
     assert "netsentinel/py.typed" in names
+    assert "netsentinel/report.schema.json" in names  # the report contract (P5.2)
 
 
 def test_wheel_metadata(dist: Dist) -> None:
@@ -248,6 +249,7 @@ def test_sdist_contents(dist: Dist) -> None:
         ]
     )
     assert names == expected
+    assert f"{SDIST_PREFIX}/src/netsentinel/report.schema.json" in names
     _check_core_metadata(_core_metadata(metadata))
 
 
