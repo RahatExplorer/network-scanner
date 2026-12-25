@@ -1,0 +1,170 @@
+{
+  "schema_version": 1,
+  "tool": "netsentinel",
+  "version": "0.0.0",
+  "started_at": "2026-01-01T00:00:00+00:00",
+  "finished_at": "2026-01-01T00:00:03+00:00",
+  "interrupted": false,
+  "counts": {
+    "open": 2,
+    "closed": 1,
+    "filtered": 1,
+    "error": 2,
+    "unresolved": 1
+  },
+  "results": [
+    {
+      "target": "localhost",
+      "address": "127.0.0.1",
+      "port": 22,
+      "status": "open",
+      "elapsed_ms": 1.5,
+      "error": null,
+      "service": "ssh",
+      "service_basis": "port",
+      "banner_status": "not_requested",
+      "banner": null,
+      "banner_bytes": null,
+      "banner_truncated": null,
+      "banner_error": null
+    },
+    {
+      "target": "localhost",
+      "address": "127.0.0.1",
+      "port": 23,
+      "status": "closed",
+      "elapsed_ms": 0.4,
+      "error": null,
+      "service": null,
+      "service_basis": null,
+      "banner_status": null,
+      "banner": null,
+      "banner_bytes": null,
+      "banner_truncated": null,
+      "banner_error": null
+    },
+    {
+      "target": "localhost",
+      "address": "::1",
+      "port": 22,
+      "status": "filtered",
+      "elapsed_ms": 3000.0,
+      "error": null,
+      "service": null,
+      "service_basis": null,
+      "banner_status": null,
+      "banner": null,
+      "banner_bytes": null,
+      "banner_truncated": null,
+      "banner_error": null
+    },
+    {
+      "target": "localhost",
+      "address": "::1",
+      "port": 23,
+      "status": "error",
+      "elapsed_ms": 0.875,
+      "error": {
+        "type": "OSError",
+        "message": "No route to host",
+        "errno": null,
+        "winerror": 10065,
+        "category": "host_unreachable"
+      },
+      "service": null,
+      "service_basis": null,
+      "banner_status": null,
+      "banner": null,
+      "banner_bytes": null,
+      "banner_truncated": null,
+      "banner_error": null
+    },
+    {
+      "target": "10.0.0.5",
+      "address": "10.0.0.5",
+      "port": 443,
+      "status": "open",
+      "elapsed_ms": 2.25,
+      "error": null,
+      "service": "https",
+      "service_basis": "port",
+      "banner_status": "not_requested",
+      "banner": null,
+      "banner_bytes": null,
+      "banner_truncated": null,
+      "banner_error": null
+    },
+    {
+      "target": "10.0.0.5",
+      "address": "10.0.0.5",
+      "port": 8080,
+      "status": "error",
+      "elapsed_ms": 12.0,
+      "error": {
+        "type": "OSError",
+        "message": "Zugriff verweigert \u00fc",
+        "errno": null,
+        "winerror": null,
+        "category": "other"
+      },
+      "service": null,
+      "service_basis": null,
+      "banner_status": null,
+      "banner": null,
+      "banner_bytes": null,
+      "banner_truncated": null,
+      "banner_error": null
+    },
+    {
+      "target": "db.example",
+      "address": null,
+      "port": null,
+      "status": "unresolved",
+      "elapsed_ms": null,
+      "error": {
+        "type": "ResolutionTimeout",
+        "message": "could not resolve db.example: DNS lookup timed out after 5s",
+        "errno": null,
+        "winerror": null,
+        "category": "resolution_timeout"
+      },
+      "service": null,
+      "service_basis": null,
+      "banner_status": null,
+      "banner": null,
+      "banner_bytes": null,
+      "banner_truncated": null,
+      "banner_error": null
+    }
+  ],
+  "scan_profile": null,
+  "banner_interrupted": false,
+  "error_counts": {
+    "port": {
+      "permission_denied": 0,
+      "local_resources": 0,
+      "address_unavailable": 0,
+      "host_unreachable": 1,
+      "network_unreachable": 0,
+      "connection_refused": 0,
+      "connection_reset": 0,
+      "other": 1
+    },
+    "resolution": {
+      "resolution_failed": 0,
+      "resolution_timeout": 1,
+      "resolution_capacity": 0,
+      "other": 0
+    },
+    "banner": {
+      "permission_denied": 0,
+      "local_resources": 0,
+      "address_unavailable": 0,
+      "host_unreachable": 0,
+      "network_unreachable": 0,
+      "connection_refused": 0,
+      "connection_reset": 0,
+      "other": 0
+    }
+  }
+}

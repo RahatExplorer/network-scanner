@@ -1,0 +1,4 @@
+target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror,service,service_basis,banner_status,banner,banner_bytes,banner_truncated,banner_error_type,banner_error_message,scan_profile,error_category,banner_error_category,host_classification
+10.0.0.7,10.0.0.7,80,open,0.750,,,,,http,port,not_requested,,,,,,web,,,tcp_responsive
+10.0.0.7,10.0.0.7,443,closed,0.500,,,,,,,,,,,,,web,,,tcp_responsive
+10.0.0.7,10.0.0.7,3000,filtered,3000.000,,,,,,,,,,,,,web,,,tcp_responsive

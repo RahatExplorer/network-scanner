@@ -1,0 +1,10 @@
+target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror,service,service_basis,banner_status,banner,banner_bytes,banner_truncated,banner_error_type,banner_error_message,scan_profile,error_category,banner_error_category,host_classification
+10.0.0.0/30,10.0.0.1,22,open,0.500,,,,,ssh,port,not_requested,,,,,,,,,tcp_responsive
+10.0.0.0/30,10.0.0.1,80,closed,0.500,,,,,,,,,,,,,,,,tcp_responsive
+10.0.0.0/30,10.0.0.2,22,closed,0.500,,,,,,,,,,,,,,,,tcp_response_observed
+10.0.0.0/30,10.0.0.2,80,closed,0.500,,,,,,,,,,,,,,,,tcp_response_observed
+fd00::/127,fd00::,22,filtered,3000.000,,,,,,,,,,,,,,,,no_response_observed
+fd00::/127,fd00::,80,filtered,3000.000,,,,,,,,,,,,,,,,no_response_observed
+fd00::/127,fd00::1,22,error,0.250,PermissionError,Permission denied,,10013,,,,,,,,,,permission_denied,,inconclusive
+fd00::/127,fd00::1,80,filtered,3000.000,,,,,,,,,,,,,,,,inconclusive
+lost.example,,,unresolved,,ResolutionError,could not resolve lost.example: Name or service not known,,,,,,,,,,,,resolution_failed,,inconclusive

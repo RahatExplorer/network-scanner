@@ -1,0 +1,285 @@
+{
+  "schema_version": 1,
+  "tool": "netsentinel",
+  "version": "0.0.0",
+  "started_at": "2026-01-01T00:00:00+00:00",
+  "finished_at": "2026-01-01T00:00:03+00:00",
+  "interrupted": false,
+  "counts": {
+    "open": 1,
+    "closed": 3,
+    "filtered": 3,
+    "error": 1,
+    "unresolved": 1
+  },
+  "results": [
+    {
+      "target": "10.0.0.0/30",
+      "address": "10.0.0.1",
+      "port": 22,
+      "status": "open",
+      "elapsed_ms": 0.5,
+      "error": null,
+      "service": "ssh",
+      "service_basis": "port",
+      "banner_status": "not_requested",
+      "banner": null,
+      "banner_bytes": null,
+      "banner_truncated": null,
+      "banner_error": null
+    },
+    {
+      "target": "10.0.0.0/30",
+      "address": "10.0.0.1",
+      "port": 80,
+      "status": "closed",
+      "elapsed_ms": 0.5,
+      "error": null,
+      "service": null,
+      "service_basis": null,
+      "banner_status": null,
+      "banner": null,
+      "banner_bytes": null,
+      "banner_truncated": null,
+      "banner_error": null
+    },
+    {
+      "target": "10.0.0.0/30",
+      "address": "10.0.0.2",
+      "port": 22,
+      "status": "closed",
+      "elapsed_ms": 0.5,
+      "error": null,
+      "service": null,
+      "service_basis": null,
+      "banner_status": null,
+      "banner": null,
+      "banner_bytes": null,
+      "banner_truncated": null,
+      "banner_error": null
+    },
+    {
+      "target": "10.0.0.0/30",
+      "address": "10.0.0.2",
+      "port": 80,
+      "status": "closed",
+      "elapsed_ms": 0.5,
+      "error": null,
+      "service": null,
+      "service_basis": null,
+      "banner_status": null,
+      "banner": null,
+      "banner_bytes": null,
+      "banner_truncated": null,
+      "banner_error": null
+    },
+    {
+      "target": "fd00::/127",
+      "address": "fd00::",
+      "port": 22,
+      "status": "filtered",
+      "elapsed_ms": 3000.0,
+      "error": null,
+      "service": null,
+      "service_basis": null,
+      "banner_status": null,
+      "banner": null,
+      "banner_bytes": null,
+      "banner_truncated": null,
+      "banner_error": null
+    },
+    {
+      "target": "fd00::/127",
+      "address": "fd00::",
+      "port": 80,
+      "status": "filtered",
+      "elapsed_ms": 3000.0,
+      "error": null,
+      "service": null,
+      "service_basis": null,
+      "banner_status": null,
+      "banner": null,
+      "banner_bytes": null,
+      "banner_truncated": null,
+      "banner_error": null
+    },
+    {
+      "target": "fd00::/127",
+      "address": "fd00::1",
+      "port": 22,
+      "status": "error",
+      "elapsed_ms": 0.25,
+      "error": {
+        "type": "PermissionError",
+        "message": "Permission denied",
+        "errno": null,
+        "winerror": 10013,
+        "category": "permission_denied"
+      },
+      "service": null,
+      "service_basis": null,
+      "banner_status": null,
+      "banner": null,
+      "banner_bytes": null,
+      "banner_truncated": null,
+      "banner_error": null
+    },
+    {
+      "target": "fd00::/127",
+      "address": "fd00::1",
+      "port": 80,
+      "status": "filtered",
+      "elapsed_ms": 3000.0,
+      "error": null,
+      "service": null,
+      "service_basis": null,
+      "banner_status": null,
+      "banner": null,
+      "banner_bytes": null,
+      "banner_truncated": null,
+      "banner_error": null
+    },
+    {
+      "target": "lost.example",
+      "address": null,
+      "port": null,
+      "status": "unresolved",
+      "elapsed_ms": null,
+      "error": {
+        "type": "ResolutionError",
+        "message": "could not resolve lost.example: Name or service not known",
+        "errno": null,
+        "winerror": null,
+        "category": "resolution_failed"
+      },
+      "service": null,
+      "service_basis": null,
+      "banner_status": null,
+      "banner": null,
+      "banner_bytes": null,
+      "banner_truncated": null,
+      "banner_error": null
+    }
+  ],
+  "scan_profile": null,
+  "banner_interrupted": false,
+  "error_counts": {
+    "port": {
+      "permission_denied": 1,
+      "local_resources": 0,
+      "address_unavailable": 0,
+      "host_unreachable": 0,
+      "network_unreachable": 0,
+      "connection_refused": 0,
+      "connection_reset": 0,
+      "other": 0
+    },
+    "resolution": {
+      "resolution_failed": 1,
+      "resolution_timeout": 0,
+      "resolution_capacity": 0,
+      "other": 0
+    },
+    "banner": {
+      "permission_denied": 0,
+      "local_resources": 0,
+      "address_unavailable": 0,
+      "host_unreachable": 0,
+      "network_unreachable": 0,
+      "connection_refused": 0,
+      "connection_reset": 0,
+      "other": 0
+    }
+  },
+  "host_discovery": {
+    "counts": {
+      "tcp_responsive": 1,
+      "tcp_response_observed": 1,
+      "no_response_observed": 1,
+      "inconclusive": 2
+    },
+    "hosts": [
+      {
+        "target": "10.0.0.0/30",
+        "address": "10.0.0.1",
+        "classification": "tcp_responsive",
+        "ports_planned": 2,
+        "ports_tested": 2,
+        "open": 1,
+        "closed": 1,
+        "filtered": 0,
+        "error": 0,
+        "not_tested": 0,
+        "open_ports": [
+          22
+        ],
+        "complete": true,
+        "gaps": []
+      },
+      {
+        "target": "10.0.0.0/30",
+        "address": "10.0.0.2",
+        "classification": "tcp_response_observed",
+        "ports_planned": 2,
+        "ports_tested": 2,
+        "open": 0,
+        "closed": 2,
+        "filtered": 0,
+        "error": 0,
+        "not_tested": 0,
+        "open_ports": [],
+        "complete": true,
+        "gaps": []
+      },
+      {
+        "target": "fd00::/127",
+        "address": "fd00::",
+        "classification": "no_response_observed",
+        "ports_planned": 2,
+        "ports_tested": 2,
+        "open": 0,
+        "closed": 0,
+        "filtered": 2,
+        "error": 0,
+        "not_tested": 0,
+        "open_ports": [],
+        "complete": true,
+        "gaps": []
+      },
+      {
+        "target": "fd00::/127",
+        "address": "fd00::1",
+        "classification": "inconclusive",
+        "ports_planned": 2,
+        "ports_tested": 2,
+        "open": 0,
+        "closed": 0,
+        "filtered": 1,
+        "error": 1,
+        "not_tested": 0,
+        "open_ports": [],
+        "complete": false,
+        "gaps": [
+          "probe_error"
+        ]
+      },
+      {
+        "target": "lost.example",
+        "address": null,
+        "classification": "inconclusive",
+        "ports_planned": 2,
+        "ports_tested": 0,
+        "open": 0,
+        "closed": 0,
+        "filtered": 0,
+        "error": 0,
+        "not_tested": 2,
+        "open_ports": [],
+        "complete": false,
+        "gaps": [
+          "unresolved"
+        ]
+      }
+    ]
+  }
+}

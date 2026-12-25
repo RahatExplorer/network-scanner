@@ -223,6 +223,12 @@ netsentinel [-h] [--version] [--list-profiles]
   only, the top-level `host_discovery` were);
   existing keys keep their names, order, types and meaning. A change that removes, renames or
   redefines a key would increase the version.
+- The full contract for all three formats (every JSON key and CSV column,
+  escaping, empty values, line endings and the compatibility rules) is in
+  [docs/report-formats.md](docs/report-formats.md). The JSON report is
+  described by a JSON Schema installed with the package,
+  `netsentinel/report.schema.json`, and reference reports in
+  `tests/golden/` pin the exact output.
 
 ### CSV reports
 

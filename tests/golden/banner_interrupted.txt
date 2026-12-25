@@ -1,0 +1,16 @@
+NetSentinel 0.0.0 - TCP connect scan
+Started:  2026-01-01T00:00:00+00:00
+Finished: 2026-01-01T00:00:03+00:00
+INTERRUPTED: banner collection did not finish; the port results are complete
+
+TARGET     ADDRESS    PORT  STATUS  SERVICE  DETAIL
+localhost  127.0.0.1  22    open    ssh
+localhost  127.0.0.1  80    open    http
+
+Summary: 2 open, 1 closed, 0 filtered, 0 error, 0 unresolved (3 results)
+Not shown: 1 closed (use --show-closed to list them)
+Service names are inferred from the port number only; the application on the port was not verified.
+
+Banners (data each service sent after a new connection; not verified):
+  127.0.0.1:22  received     SSH-2.0-OpenSSH_9.6\r\n
+  127.0.0.1:80  interrupted

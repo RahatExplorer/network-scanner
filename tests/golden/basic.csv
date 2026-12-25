@@ -1,0 +1,8 @@
+target,address,port,status,elapsed_ms,error_type,error_message,errno,winerror,service,service_basis,banner_status,banner,banner_bytes,banner_truncated,banner_error_type,banner_error_message,scan_profile,error_category,banner_error_category
+localhost,127.0.0.1,22,open,1.500,,,,,ssh,port,not_requested,,,,,,,,
+localhost,127.0.0.1,23,closed,0.400,,,,,,,,,,,,,,,
+localhost,::1,22,filtered,3000.000,,,,,,,,,,,,,,,
+localhost,::1,23,error,0.875,OSError,No route to host,,10065,,,,,,,,,,host_unreachable,
+10.0.0.5,10.0.0.5,443,open,2.250,,,,,https,port,not_requested,,,,,,,,
+10.0.0.5,10.0.0.5,8080,error,12.000,OSError,Zugriff verweigert \xfc,,,,,,,,,,,,other,
+db.example,,,unresolved,,ResolutionTimeout,could not resolve db.example: DNS lookup timed out after 5s,,,,,,,,,,,,resolution_timeout,

@@ -1,0 +1,24 @@
+NetSentinel 0.0.0 - TCP connect scan
+Started:  2026-01-01T00:00:00+00:00
+Finished: 2026-01-01T00:00:03+00:00
+
+TARGET      ADDRESS    PORT  STATUS      SERVICE  DETAIL
+localhost   127.0.0.1  22    open        ssh
+localhost   ::1        22    filtered
+localhost   ::1        23    error                No route to host [winerror 10065]
+10.0.0.5    10.0.0.5   443   open        https
+10.0.0.5    10.0.0.5   8080  error                Zugriff verweigert \xfc
+db.example  -          -     unresolved           could not resolve db.example: DNS lookup timed out after 5s
+
+Summary: 2 open, 1 closed, 1 filtered, 2 error, 1 unresolved (7 results)
+Not shown: 1 closed (use --show-closed to list them)
+Service names are inferred from the port number only; the application on the port was not verified.
+
+Errors by cause (from the error codes; JSON and CSV have the raw details):
+  Port probes: 1 host_unreachable, 1 other
+  Name lookups: 1 resolution_timeout
+resolution_timeout: the lookup did not finish in time; no port was tested.
+host_unreachable: the host was reported unreachable, possibly by a router
+  or firewall on the way; this does not prove the host is down.
+other: the error codes are missing, not recognised or contradictory; see
+  the raw message and codes.

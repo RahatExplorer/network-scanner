@@ -1,0 +1,26 @@
+NetSentinel 0.0.0 - TCP connect scan
+Started:  2026-01-01T00:00:00+00:00
+Finished: 2026-01-01T00:00:03+00:00
+Profile:  web (20 built-in ports)
+INTERRUPTED: partial results; the scan did not finish
+
+TARGET    ADDRESS   PORT  STATUS    SERVICE  DETAIL
+10.0.0.7  10.0.0.7  80    open      http
+10.0.0.7  10.0.0.7  3000  filtered
+
+Summary: 1 open, 1 closed, 1 filtered, 0 error, 0 unresolved (3 results)
+Not shown: 1 closed (use --show-closed to list them)
+Service names are inferred from the port number only; the application on the port was not verified.
+
+Host discovery (from the TCP results above; no other probes were sent):
+TARGET    ADDRESS   CLASSIFICATION  EVIDENCE
+10.0.0.7  10.0.0.7  tcp_responsive  1 open (80), 1 closed, 1 filtered, 17 not tested; 3/20 ports tested; incomplete: not_tested
+Hosts: 1 tcp_responsive, 0 tcp_response_observed, 0 no_response_observed, 0 inconclusive (1 addresses)
+tcp_responsive: a TCP connection was accepted on at least one tested port.
+tcp_response_observed: a tested port refused the connection; none accepted it.
+no_response_observed: every tested port timed out.
+inconclusive: no response was seen, and errors, untested ports or a
+  failed lookup leave the evidence incomplete.
+TCP silence does not prove a host is offline or absent: a firewall can drop
+the probes, and the ports tested may simply be unused. A response may come
+from a firewall, proxy or other middlebox rather than the host itself.
