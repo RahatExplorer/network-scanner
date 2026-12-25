@@ -1,3 +1,4 @@
+import argparse
 import builtins
 import io
 import json
@@ -99,6 +100,61 @@ def test_usage_errors(run: Callable[..., Run], argv: list[str]) -> None:
     assert result.code == 2
     assert "usage: netsentinel" in result.err
     assert result.out == ""
+
+
+@pytest.mark.parametrize(
+    ("raw", "shown"),
+    [
+        ("\x1b[31m", "\\x1b[31m"),  # a terminal escape sequence
+        ("\r", "\\r"),
+        ("\n", "\\n"),
+        # A forged second line. No spaces: argparse reads an argument with a
+        # space as a target, which NetSentinel's own target checks refuse.
+        ("\r\nnetsentinel:error:forged", "\\r\\nnetsentinel:error:forged"),
+        ("\\", "\\\\"),  # doubled, so an escape in the output is never ambiguous
+    ],
+)
+def test_unrecognized_arguments_are_escaped(
+    run: Callable[..., Run], fake_network: Callable[..., Any], raw: str, shown: str
+) -> None:
+    net = fake_network()
+    plain = run(["-p", "80", "127.0.0.1", "--bogusX"], net=net)
+    assert plain.err.endswith("\nnetsentinel: error: unrecognized arguments: --bogusX\n")
+    result = run(["-p", "80", "127.0.0.1", f"--bogus{raw}X"], net=net)
+    assert result.code == plain.code == 2
+    assert result.out == ""
+    # The same usage text and the same error line, with only the argument escaped.
+    assert result.err == plain.err.replace("--bogusX", f"--bogus{shown}X")
+    assert result.err.isascii()
+    assert "\x1b" not in result.err
+    assert "\r" not in result.err
+    assert result.err.count("\n") == plain.err.count("\n")
+    assert net.connects == []
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [],
+        ["-p", "80"],
+        ["-p", "80", "-4", "-6", "127.0.0.1"],
+        ["-p", "80", "--format", "xml", "127.0.0.1"],
+        ["-p", "80", "--profile", "web", "127.0.0.1"],
+        ["--profile", "web", "--profile", "web", "127.0.0.1"],
+        ["-p", "80", "--timeout", "127.0.0.1"],
+        ["-p", "80", "--unknown", "127.0.0.1"],
+    ],
+)
+def test_ordinary_usage_errors_read_exactly_as_argparse_writes_them(
+    run: Callable[..., Run], monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> None:
+    escaped = run(argv)
+    monkeypatch.setattr(cli._Parser, "error", argparse.ArgumentParser.error)
+    stock = run(argv)
+    assert escaped.code == stock.code == 2
+    assert escaped.err == stock.err
+    assert escaped.err.count("netsentinel: error: ") == 1
+    assert escaped.out == stock.out == ""
 
 
 @pytest.mark.parametrize(
@@ -817,6 +873,57 @@ def test_junction_escape_rejected(run: Callable[..., Run], work_dir: Path) -> No
     result = run(["-p", "80", "-o", "junction/report.txt", "127.0.0.1"])
     assert result.code == 2
     assert list(outside.iterdir()) == []
+
+
+# Names Windows treats specially: device names (any case, any extension,
+# trailing spaces, superscript digits), names it would strip (trailing dot or
+# space) and characters it does not allow in file names.
+WINDOWS_RESERVED_NAME_CASES = (
+    "CON",
+    "con",
+    "Con.txt",
+    "PRN",
+    "AUX.log",
+    "NUL",
+    "NUL.tar.gz",
+    "NUL .txt",
+    "COM1",
+    "com9.csv",
+    "LPT1",
+    "LPT9.txt",
+    "COM\u00b9",
+    "LPT\u00b3.txt",
+    "CONIN$",
+    "CONOUT$.txt",
+    "report.",
+    "report ",
+    "a:b",
+    "a<b",
+    "a>b",
+    'a"b',
+    "a|b",
+    "a?b",
+    "a*b",
+    "a\tb",
+)
+
+
+@pytest.mark.windows
+@pytest.mark.skipif(
+    sys.platform != "win32" or not hasattr(os.path, "isreserved"),
+    reason="os.path.isreserved exists only on Windows, from Python 3.13",
+)
+def test_every_name_windows_reserves_is_refused(work_dir: Path) -> None:
+    # Python's own judgement of each name, on the running Windows: whatever it
+    # reserves must be refused as a report name. Names it does not reserve
+    # are not asserted either way, so a later Python cannot break this test.
+    isreserved: Callable[[str], bool] = getattr(os.path, "isreserved")  # noqa: B009
+    reserved = [name for name in WINDOWS_RESERVED_NAME_CASES if isreserved(name)]
+    assert "CON" in reserved  # the comparison means something
+    for name in reserved:
+        with pytest.raises(cli.ValidationError):
+            cli.resolve_report_path(name, reports_dir=work_dir / "reports", force=False)
+    assert not (work_dir / "reports").exists()
 
 
 @pytest.mark.parametrize(

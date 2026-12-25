@@ -7,6 +7,7 @@ hand-offs, never the operating system's scheduling, decide every outcome.
 Set ``NETSENTINEL_RACE_REPEAT=N`` to run each threaded script N times.
 """
 
+import itertools
 import os
 import socket
 import threading
@@ -17,6 +18,7 @@ import pytest
 
 from netsentinel import cli, service
 from netsentinel._ratelimit import (
+    WAIT_SLICE_SECONDS,
     _ConditionPacer,
     _SleepPacer,
     _StartGate,
@@ -521,6 +523,84 @@ def test_condition_pacer_wait_releases_the_lock_and_wakes_on_notify(
         pacer.wait(condition, deadline, 0)
     helper.join(REAL_LIMIT)
     assert not helper.is_alive()
+
+
+class _RecordingCondition:
+    """Stands in for the gate's condition: records each wait's timeout and
+    advances a virtual clock by it, as if nothing woke the waiter early."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.timeouts: list[float | None] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def wait(self, timeout: float | None = None) -> bool:
+        assert timeout is not None, "an unbounded wait cannot notice Ctrl+C on Windows"
+        self.timeouts.append(timeout)
+        self.now += timeout
+        return False
+
+
+class _SlicedPacer(_ConditionPacer):
+    """The real ``_ConditionPacer.wait``, run against a ``_RecordingCondition``."""
+
+    def __init__(self, condition: _RecordingCondition) -> None:
+        super().__init__(monotonic=condition.monotonic)
+        self.condition = condition
+
+    def wait(self, condition: threading.Condition, deadline: float | None, who: int) -> None:
+        del condition  # the gate's real condition: replaced by the recording one
+        super().wait(self.condition, deadline, who)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("deadline", "expected"),
+    [
+        (None, [WAIT_SLICE_SECONDS]),  # waiting for another ticket
+        (1000.0, [WAIT_SLICE_SECONDS]),  # a long rate wait: one slice only
+        (0.0625, [0.0625]),  # shorter than a slice: exactly up to the deadline
+        (0.0, []),  # the deadline has come: no wait
+        (-1.0, []),  # past: no wait
+    ],
+)
+def test_condition_pacer_never_waits_longer_than_one_slice(
+    deadline: float | None, expected: list[float]
+) -> None:
+    assert WAIT_SLICE_SECONDS == 0.1
+    condition = _RecordingCondition()
+    _ConditionPacer(monotonic=condition.monotonic).wait(
+        condition,  # type: ignore[arg-type]
+        deadline,
+        0,
+    )
+    assert condition.timeouts == expected
+
+
+def test_sliced_waits_keep_the_interval_and_the_ticket_order() -> None:
+    condition = _RecordingCondition()
+    gate = _StartGate(0.1, _SlicedPacer(condition))  # a 10 s interval: the longest one
+    created: list[tuple[int, float]] = []
+
+    def opener(ticket: int) -> Callable[[], int]:
+        def create() -> int:
+            created.append((ticket, condition.now))
+            return ticket
+
+        return create
+
+    for ticket in (gate.issue(), gate.issue(), gate.issue()):
+        assert gate.open(ticket, opener(ticket), lambda: None) == ticket
+    assert [ticket for ticket, _ in created] == [0, 1, 2]
+    starts = [start for _, start in created]
+    assert starts[0] == 0.0  # the first socket at once, without waiting
+    for earlier, later in itertools.pairwise(starts):
+        # Never early, and late by less than one slice.
+        assert 10.0 <= later - earlier < 10.0 + WAIT_SLICE_SECONDS
+    assert condition.timeouts, "the rate limit must have waited"
+    assert max(t for t in condition.timeouts if t is not None) <= WAIT_SLICE_SECONDS
+    assert len(condition.timeouts) >= 2 * 10.0 / WAIT_SLICE_SECONDS  # in slices, not at once
 
 
 # --- the scan path -----------------------------------------------------------------

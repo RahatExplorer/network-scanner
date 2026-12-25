@@ -16,7 +16,7 @@ import tempfile
 import traceback
 from collections.abc import Sequence
 from pathlib import Path, PureWindowsPath
-from typing import Any, Final, TextIO
+from typing import Any, Final, NoReturn, TextIO
 
 from netsentinel import __version__
 from netsentinel.config import (
@@ -149,11 +149,22 @@ class _StoreProfileOnce(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
+class _Parser(argparse.ArgumentParser):
+    """An argument parser whose error messages are ASCII-escaped.
+
+    argparse repeats unrecognized arguments as they were given, so control
+    characters in them (escape sequences, CR, LF) would reach the terminal.
+    The message is escaped like every other NetSentinel message; the usage
+    text and exit code 2 are unchanged.
+    """
+
+    def error(self, message: str) -> NoReturn:
+        super().error(sanitize_ascii(message))
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the argument parser. Has no side effects."""
-    parser = argparse.ArgumentParser(
-        prog=PROG, description=_DESCRIPTION, epilog=_EPILOG, allow_abbrev=False
-    )
+    parser = _Parser(prog=PROG, description=_DESCRIPTION, epilog=_EPILOG, allow_abbrev=False)
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument(
         "--list-profiles",

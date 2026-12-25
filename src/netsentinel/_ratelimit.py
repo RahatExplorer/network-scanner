@@ -20,15 +20,22 @@ time while every line of the gate itself still runs.
 import threading
 import time
 from collections.abc import Callable
-from typing import Protocol
+from typing import Final, Protocol
+
+# Longest single wait of ``_ConditionPacer``. On Windows a Ctrl+C is not
+# delivered while a thread is blocked in ``Condition.wait``, so a thread that
+# waits there (the calling thread does, during banner collection with several
+# workers) would otherwise notice it only when the whole wait ends.
+WAIT_SLICE_SECONDS: Final = 0.1
 
 
 class _Pacer(Protocol):
     """The gate's only source of time.
 
     ``wait`` is always called with ``condition`` held. ``deadline`` is a
-    ``monotonic()`` value, or ``None`` to wait until notified. ``who`` is the
-    waiting ticket, used only to label waiters in tests.
+    ``monotonic()`` value, or ``None`` to wait until notified. ``wait`` may
+    return early; the gate re-checks everything after each return. ``who`` is
+    the waiting ticket, used only to label waiters in tests.
     """
 
     def monotonic(self) -> float: ...
@@ -75,7 +82,11 @@ class _ConditionPacer:
     """Pacer for several worker threads (used from P1.3 on).
 
     It waits on the gate's condition, which releases the gate's lock, so a
-    ticket advance or ``cancel()`` wakes waiters at once.
+    ticket advance or ``cancel()`` wakes waiters at once. Each wait lasts at
+    most ``WAIT_SLICE_SECONDS``, so it may return before the deadline or a
+    notification; the gate re-checks cancellation, its ticket and the
+    deadline after every return, so pacing and ordering are unchanged and a
+    Ctrl+C in the waiting thread is noticed within one slice.
     """
 
     def __init__(
@@ -95,11 +106,11 @@ class _ConditionPacer:
     def wait(self, condition: threading.Condition, deadline: float | None, who: int) -> None:
         del who
         if deadline is None:
-            condition.wait()
+            condition.wait(timeout=WAIT_SLICE_SECONDS)
             return
         delay = deadline - self.monotonic()
         if delay > 0:
-            condition.wait(timeout=delay)
+            condition.wait(timeout=min(delay, WAIT_SLICE_SECONDS))
 
 
 class _StartGate:
