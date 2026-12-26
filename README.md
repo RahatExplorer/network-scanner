@@ -108,8 +108,11 @@ In PowerShell, quote port lists that contain commas (`-p '22,80,443'`):
 unquoted, PowerShell splits them into separate arguments.
 
 When stdout and stderr are both an interactive terminal, NetSentinel shows
-a short startup logo on stderr (about half a second, animated where the
-terminal supports ANSI escape sequences) before it scans. It is never shown
+a startup logo on stderr before it scans: a shield emblem and the
+NETSENTINEL wordmark in a violet, magenta and blue gradient, sized to the
+terminal's width (a small ASCII version where the terminal is narrow or its
+encoding cannot show block characters), revealed in about a second where
+the terminal supports ANSI escape sequences. It is never shown
 when either stream is redirected or piped, or with `TERM=dumb`. It is also
 never shown for `--help`, `--version` or `--list-profiles`, for errors in
 the command line itself (an unknown or incomplete option), or for an

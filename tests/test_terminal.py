@@ -1,6 +1,7 @@
 """Terminal capability checks (``_terminal``). No real console mode is changed."""
 
 import ctypes
+import io
 import os
 import shutil
 import sys
@@ -15,6 +16,7 @@ from netsentinel._terminal import (
     STD_ERROR_HANDLE,
     ColourMode,
     TerminalDeps,
+    can_encode,
     colour_mode,
     enable_ansi,
     is_dumb,
@@ -58,6 +60,46 @@ def test_a_stream_without_a_callable_isatty_is_not_a_terminal() -> None:
 
     assert is_tty(object()) is False
     assert is_tty(NotCallable()) is False
+
+
+class _Encoded:
+    def __init__(self, encoding: object) -> None:
+        self.encoding = encoding
+
+
+ART = "\u2588\u2580\u2584\u2554\u2550\u2591"  # a sample of the logo's characters
+
+
+@pytest.mark.parametrize(
+    ("encoding", "expected"),
+    [
+        ("utf-8", True),
+        ("UTF-8", True),
+        ("utf-16", True),
+        ("cp437", True),  # the classic console code page has every one
+        ("cp1252", False),
+        ("ascii", False),
+        ("no-such-codec", False),
+        (None, False),  # io.StringIO
+        (42, False),
+    ],
+)
+def test_can_encode(encoding: object, expected: bool) -> None:
+    assert can_encode(_Encoded(encoding), ART) is expected
+
+
+def test_can_encode_a_stream_whose_encoding_fails() -> None:
+    class _Broken:
+        @property
+        def encoding(self) -> str:
+            raise OSError("detached")
+
+    assert can_encode(_Broken(), ART) is False
+
+
+def test_can_encode_without_an_encoding_attribute() -> None:
+    assert can_encode(object(), ART) is False
+    assert can_encode(io.StringIO(), ART) is False
 
 
 @pytest.mark.parametrize(

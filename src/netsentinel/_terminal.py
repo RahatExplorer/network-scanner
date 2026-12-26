@@ -65,6 +65,25 @@ def is_tty(stream: object) -> bool:
         return False
 
 
+def can_encode(stream: object, text: str) -> bool:
+    """Whether ``stream``'s encoding can write every character of ``text``.
+
+    A stream without a usable ``encoding`` (``io.StringIO`` has none) or
+    with an unknown one counts as unable, so the caller falls back to ASCII.
+    """
+    try:
+        encoding = getattr(stream, "encoding", None)
+    except Exception:  # noqa: BLE001 - a broken stream just gets the ASCII logo
+        return False
+    if not isinstance(encoding, str):
+        return False
+    try:
+        text.encode(encoding)
+    except (LookupError, UnicodeError):
+        return False
+    return True
+
+
 def is_dumb(environ: Mapping[str, str]) -> bool:
     """``TERM=dumb``: the terminal understands no escape sequences at all."""
     return environ.get("TERM", "").strip().lower() == "dumb"
@@ -144,6 +163,8 @@ def system_kernel32() -> Kernel32 | None:
 # The only environment variables NetSentinel reads, all of them about how
 # to show the startup logo. Nothing else in the package reads the
 # environment, so no other setting can change what is scanned or reported.
+# (The standard library's shutil.get_terminal_size, used for the logo's
+# size below, also honours COLUMNS and LINES; that too only sizes the logo.)
 ENVIRONMENT_VARIABLES: Final = ("NO_COLOR", "TERM", "COLORTERM", "WT_SESSION")
 
 

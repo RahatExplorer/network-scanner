@@ -19,10 +19,20 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Final, NoReturn, TextIO
 
 from netsentinel import __version__
-from netsentinel._branding import logo_frames, play, show, static_logo
+from netsentinel._branding import (
+    Outcome,
+    art_characters,
+    choose_layout,
+    logo_frames,
+    play,
+    required_columns,
+    show,
+    static_logo,
+)
 from netsentinel._terminal import (
     ColourMode,
     TerminalDeps,
+    can_encode,
     colour_mode,
     enable_ansi,
     is_dumb,
@@ -328,6 +338,17 @@ def _with_notices(deps: ScanDeps | None, err: TextIO) -> ScanDeps:
     return dataclasses.replace(scan_deps, notice=lambda text: _notice(err, text))
 
 
+def _terminal_size(terminal: TerminalDeps) -> tuple[int, int]:
+    """The terminal's columns and lines; 80 by 24 if they cannot be read."""
+    try:
+        columns, lines = terminal.get_size()
+    except Exception:  # noqa: BLE001 - the size only shapes the logo
+        return 80, 24
+    if not (isinstance(columns, int) and isinstance(lines, int)) or columns <= 0 or lines <= 0:
+        return 80, 24
+    return columns, lines
+
+
 def _show_startup(
     args: argparse.Namespace, out: TextIO, err: TextIO, terminal: TerminalDeps
 ) -> None:
@@ -335,36 +356,54 @@ def _show_startup(
 
     Shown only when stdout and stderr are both terminals, ``--no-logo`` is
     not given and ``TERM`` is not ``dumb``, so nothing is added to
-    redirected output or pipelines. It is animated only when ANSI escape
-    sequences can be used (on Windows: the console accepts
-    virtual-terminal processing, which is switched back before returning)
-    and ``--no-animation`` is not given; otherwise the static logo is
-    shown, in colour only when ANSI works and neither ``--no-color`` nor
-    ``NO_COLOR`` says otherwise. Drawing errors only end the drawing; only
-    ``KeyboardInterrupt`` propagates. Runs before any DNS lookup or socket.
+    redirected output or pipelines. The layout is the largest that fits the
+    terminal's width; it is the ASCII logo if stderr's encoding cannot show
+    the block and box-drawing characters. It is animated only when ANSI
+    escape sequences can be used (on Windows: the console accepts
+    virtual-terminal processing, which is switched back before returning),
+    ``--no-animation`` is not given and the whole logo fits on screen;
+    otherwise the static logo is shown, in colour only when ANSI works and
+    neither ``--no-color`` nor ``NO_COLOR`` says otherwise. If the terminal
+    becomes too narrow during the animation, a logo that fits is shown
+    instead. Drawing errors only end the drawing; only ``KeyboardInterrupt``
+    propagates. Runs before any DNS lookup or socket.
     """
     if args.no_logo or not (is_tty(out) and is_tty(err)):
         return
     environ = terminal.get_environ()
     if is_dumb(environ):
         return
+    restore = None
     try:
-        kernel32 = terminal.get_kernel32()
-    except Exception:  # noqa: BLE001 - no console functions means no ANSI
-        restore = None
-    else:
-        restore = enable_ansi(kernel32)
-    try:
-        try:
-            columns, lines = terminal.get_size()
-        except (OSError, ValueError):
-            columns, lines = 80, 24
+        # No console functions means no ANSI. Inside the outer try, so a
+        # Ctrl+C right after the console mode changes still restores it.
+        with contextlib.suppress(Exception):
+            restore = enable_ansi(terminal.get_kernel32())
+        unicode = can_encode(err, art_characters())
+        columns, lines = _terminal_size(terminal)
+        layout = choose_layout(columns, unicode=unicode)
         ansi = restore is not None
         colour = colour_mode(environ) if ansi and not args.no_color else ColourMode.NONE
-        frames = logo_frames(__version__, colour, columns)
+        frames = logo_frames(__version__, colour, layout, columns)
+        needed = required_columns(layout, columns)
+        if columns < needed:
+            return  # too narrow for any logo
+        height = len(frames[-1])
+
+        def fits() -> bool:
+            now_columns, now_lines = _terminal_size(terminal)
+            return now_columns >= needed and now_lines > height + 1
+
         # Redrawing in place needs the whole logo on screen at once.
-        if ansi and not args.no_animation and lines > len(frames[-1]) + 1:
-            play(err, frames, terminal.get_sleep())
+        if ansi and not args.no_animation and lines > height + 1:
+            if play(err, frames, terminal.get_sleep(), fits) is Outcome.RESIZED:
+                # The animation erased itself; show a static logo only if one
+                # fits the terminal's new width and height.
+                columns, lines = _terminal_size(terminal)
+                layout = choose_layout(columns, unicode=unicode)
+                frames = logo_frames(__version__, colour, layout, columns)
+                if columns >= required_columns(layout, columns) and lines > len(frames[-1]) + 1:
+                    show(err, static_logo(frames))
         else:
             show(err, static_logo(frames))
     finally:
