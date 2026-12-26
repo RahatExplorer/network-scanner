@@ -5,7 +5,7 @@ A Python TCP network scanner built for learning cybersecurity fundamentals.
 ## Status
 
 **NetSentinel** 0.1.0 (alpha), an installable `netsentinel` package with a
-`netsentinel` command. Phases 1-4 are complete and merged:
+`netsentinel` command. Phases 1-5 are complete and merged:
 
 - Phase 1: the original script rebuilt as a package under `src/`.
 - Phase 2: hardening (stricter input validation, DNS and IPv6 safety fixes
@@ -17,8 +17,7 @@ A Python TCP network scanner built for learning cybersecurity fundamentals.
   reports, and a security review with its fixes (prompt Ctrl+C during
   banner pacing on Windows, escaped argument errors).
 
-Phase 5 (reliability and architectural consolidation) is in progress.
-Merged so far:
+Phase 5 (reliability and architectural consolidation) consisted of:
 
 - P5.1: oversized scans of literal addresses and ranges are refused before
   any DNS lookup; if the report file cannot be written, the error goes to
@@ -32,11 +31,11 @@ Merged so far:
   behaviour; tests now check every summary field on every finished and
   interrupted path, and that the scan never parses, resolves or
   safety-checks a target again once planning is done.
-
-P5.4 (in review) fixes finding F-07: an `errno` or `winerror` taken from an
-exception that is not exactly an integer (such as a boolean) is now
-reported as `null`. Error codes taken from exceptions therefore stay valid
-under the JSON schema and no longer stop the CSV report from being written.
+- P5.4: a fix for finding F-07: an `errno` or `winerror` taken from an
+  exception that is not exactly an integer (such as a boolean) is now
+  reported as `null`. Error codes taken from exceptions therefore stay
+  valid under the JSON schema and no longer stop the CSV report from
+  being written.
 
 NetSentinel is a TCP connect scanner: it reports whether each port accepted
 a connection, and names the service conventionally used on each open port's
