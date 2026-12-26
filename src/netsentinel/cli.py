@@ -19,6 +19,15 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Final, NoReturn, TextIO
 
 from netsentinel import __version__
+from netsentinel._branding import logo_frames, play, show, static_logo
+from netsentinel._terminal import (
+    ColourMode,
+    TerminalDeps,
+    colour_mode,
+    enable_ansi,
+    is_dumb,
+    is_tty,
+)
 from netsentinel.config import (
     BANNER_MAX_BYTES,
     DEFAULT_DNS_TIMEOUT,
@@ -264,6 +273,24 @@ def build_parser() -> argparse.ArgumentParser:
         "-v", "--verbose", action="count", default=0, help="show diagnostic details"
     )
     parser.add_argument(
+        "--no-logo",
+        action="store_true",
+        help=(
+            "do not show the startup logo (it is only shown on stderr, and only when "
+            "stdout and stderr are both terminals)"
+        ),
+    )
+    parser.add_argument(
+        "--no-animation",
+        action="store_true",
+        help="show the startup logo without animating it",
+    )
+    parser.add_argument(
+        "--no-color",
+        action="store_true",
+        help="do not use colors (setting the NO_COLOR environment variable does the same)",
+    )
+    parser.add_argument(
         "targets",
         nargs="+",
         metavar="TARGET",
@@ -299,6 +326,50 @@ def _with_notices(deps: ScanDeps | None, err: TextIO) -> ScanDeps:
     if scan_deps.notice is not None:
         return scan_deps
     return dataclasses.replace(scan_deps, notice=lambda text: _notice(err, text))
+
+
+def _show_startup(
+    args: argparse.Namespace, out: TextIO, err: TextIO, terminal: TerminalDeps
+) -> None:
+    """Show the startup logo on stderr, if this is an interactive terminal.
+
+    Shown only when stdout and stderr are both terminals, ``--no-logo`` is
+    not given and ``TERM`` is not ``dumb``, so nothing is added to
+    redirected output or pipelines. It is animated only when ANSI escape
+    sequences can be used (on Windows: the console accepts
+    virtual-terminal processing, which is switched back before returning)
+    and ``--no-animation`` is not given; otherwise the static logo is
+    shown, in colour only when ANSI works and neither ``--no-color`` nor
+    ``NO_COLOR`` says otherwise. Drawing errors only end the drawing; only
+    ``KeyboardInterrupt`` propagates. Runs before any DNS lookup or socket.
+    """
+    if args.no_logo or not (is_tty(out) and is_tty(err)):
+        return
+    environ = terminal.get_environ()
+    if is_dumb(environ):
+        return
+    try:
+        kernel32 = terminal.get_kernel32()
+    except Exception:  # noqa: BLE001 - no console functions means no ANSI
+        restore = None
+    else:
+        restore = enable_ansi(kernel32)
+    try:
+        try:
+            columns, lines = terminal.get_size()
+        except (OSError, ValueError):
+            columns, lines = 80, 24
+        ansi = restore is not None
+        colour = colour_mode(environ) if ansi and not args.no_color else ColourMode.NONE
+        frames = logo_frames(__version__, colour, columns)
+        # Redrawing in place needs the whole logo on screen at once.
+        if ansi and not args.no_animation and lines > len(frames[-1]) + 1:
+            play(err, frames, terminal.get_sleep())
+        else:
+            show(err, static_logo(frames))
+    finally:
+        if restore is not None:
+            restore()
 
 
 def _is_link(path: Path) -> bool:
@@ -580,8 +651,14 @@ def main(  # noqa: PLR0911, PLR0912
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
     deps: ScanDeps | None = None,
+    terminal: TerminalDeps | None = None,
 ) -> int:
-    """Run the command line and return the process exit code."""
+    """Run the command line and return the process exit code.
+
+    ``terminal`` replaces the terminal access used for the startup logo
+    (environment, sleep, Windows console functions, terminal size); it is
+    meant for tests.
+    """
     out = stdout if stdout is not None else sys.stdout
     err = stderr if stderr is not None else sys.stderr
 
@@ -616,6 +693,11 @@ def main(  # noqa: PLR0911, PLR0912
             workers=parse_workers(args.workers),
             banner=args.banner,
         )
+        # The checks done here are complete: argparse errors, the -o path,
+        # ports or profile, timeouts, rate and workers. Targets, the address
+        # family and the probe limits are only checked inside run_scan, so
+        # a refusal of those (exit 2, 3 or 4) can still follow the logo.
+        _show_startup(args, out, err, terminal if terminal is not None else TerminalDeps())
         try:
             summary = run_scan(
                 ScanRequest(
