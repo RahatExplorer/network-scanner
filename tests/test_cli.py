@@ -1,5 +1,6 @@
 import argparse
 import builtins
+import csv
 import io
 import json
 import logging
@@ -1885,19 +1886,32 @@ def test_csv_negative_elapsed_is_written_unprefixed(
     assert data["results"][0]["elapsed_ms"] == -250.0
 
 
-def test_csv_invalid_error_code_exits_1_without_a_file(
+def test_csv_bool_errno_is_written_as_an_empty_cell(
     run: Callable[..., Run], fake_network: Callable[..., Any], work_dir: Path
 ) -> None:
-    # A bool errno survives ErrorInfo.from_exception; JSON writes it, CSV refuses it.
+    # F-07 (fixed in P5.4): a bool errno used to survive ErrorInfo.from_exception,
+    # so the CSV report was refused and the run exited 1. It is now recorded as
+    # no code. (A report that cannot be rendered still exits 1 without a file:
+    # see test_csv_non_finite_elapsed_exits_1_without_a_file.)
     net = fake_network({("127.0.0.1", 80): OSError(True, "odd")})
     result = run(["-p", "80", "--format", "csv", "-o", "r.csv", "127.0.0.1"], net=net)
-    assert result.code == 1
-    assert (
-        result.err == "netsentinel: error: cannot write CSV report: errno is not a whole number\n"
+    assert result.code == 0, result.err
+    assert result.out == ""
+    target = work_dir / "reports" / "r.csv"
+    _assert_reported_destination(result.err, target.resolve())
+    text = target.read_text(encoding="ascii")
+    (row,) = csv.DictReader(io.StringIO(text))
+    assert (row["status"], row["error_message"], row["errno"], row["winerror"]) == (
+        "error",
+        "odd",
+        "",
+        "",
     )
-    assert result.out == ""  # no report was rendered, so there is nothing to fall back to
-    assert not (work_dir / "reports").exists()
-    assert run(["-p", "80", "--format", "json", "127.0.0.1"], net=net).code == 0
+    assert row["error_category"] == "other"
+    json_run = run(["-p", "80", "--format", "json", "127.0.0.1"], net=net)
+    assert json_run.code == 0
+    error = json.loads(json_run.out)["results"][0]["error"]
+    assert (error["errno"], error["winerror"], error["category"]) == (None, None, "other")
 
 
 def test_csv_partial_report_after_ctrl_c(

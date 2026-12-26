@@ -55,11 +55,14 @@ class ErrorInfo:
         winerror_value = getattr(exc, "winerror", None)
         strerror = getattr(exc, "strerror", None)
         message = strerror if isinstance(strerror, str) and strerror else str(exc)
+        # Only an exact int is an error code: a bool, an IntEnum or another
+        # int subclass from an unusual exception is recorded as no code, so
+        # reports never carry anything but an integer or null (F-07).
         return cls(
             type_name=type(exc).__name__,
             message=message or type(exc).__name__,
-            errno=errno_value if isinstance(errno_value, int) else None,
-            winerror=winerror_value if isinstance(winerror_value, int) else None,
+            errno=errno_value if type(errno_value) is int else None,
+            winerror=winerror_value if type(winerror_value) is int else None,
         )
 
     def to_dict(self) -> dict[str, object]:

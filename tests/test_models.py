@@ -1,4 +1,5 @@
 import dataclasses
+import enum
 import errno
 import ipaddress
 import json
@@ -13,6 +14,7 @@ from netsentinel.models import (
     SERVICE_BASIS_PORT,
     BannerInfo,
     BannerStatus,
+    ErrorCategory,
     ErrorInfo,
     HostName,
     ResolvedAddress,
@@ -21,6 +23,7 @@ from netsentinel.models import (
     ScanSummary,
     Target,
     escape_bytes,
+    socket_error_category,
 )
 
 
@@ -336,3 +339,55 @@ def test_summary_profile_defaults_to_none() -> None:
     moment = datetime(2026, 1, 1, tzinfo=UTC)
     assert ScanSummary(moment, moment, ()).profile is None
     assert ScanSummary(moment, moment, (), profile="web").profile == "web"
+
+
+# --- error codes are exact integers or None (F-07) ------------------------------
+
+
+class _Code(enum.IntEnum):
+    UNREACHABLE = 10065
+
+
+class _MyInt(int):
+    pass
+
+
+def _coded_error(errno_value: object = None, winerror_value: object = None) -> OSError:
+    """An exception carrying arbitrary ``errno`` and ``winerror`` values,
+    as a custom or unusual exception might."""
+    exc = OSError("odd failure")
+    # By name: OSError has no winerror attribute outside Windows.
+    for name, value in (("errno", errno_value), ("winerror", winerror_value)):
+        setattr(exc, name, value)
+    return exc
+
+
+NOT_EXACT_INTEGERS = [True, False, _Code.UNREACHABLE, _MyInt(13)]
+NOT_EXACT_IDS = ["True", "False", "IntEnum", "int-subclass"]
+
+
+@pytest.mark.parametrize("value", NOT_EXACT_INTEGERS, ids=NOT_EXACT_IDS)
+@pytest.mark.parametrize("code", ["errno", "winerror"])
+def test_error_codes_that_are_not_exact_integers_become_none(code: str, value: object) -> None:
+    exc = _coded_error(**{f"{code}_value": value})
+    info = ErrorInfo.from_exception(exc)
+    assert getattr(info, code) is None
+    assert info.to_dict()[code] is None
+    assert info.message == "odd failure"  # the rest of the error is kept
+
+
+@pytest.mark.parametrize("value", [1, 13, 10065, -1, -2147467259], ids=repr)
+@pytest.mark.parametrize("code", ["errno", "winerror"])
+def test_exact_integer_error_codes_are_kept(code: str, value: int) -> None:
+    info = ErrorInfo.from_exception(_coded_error(**{f"{code}_value": value}))
+    kept = getattr(info, code)
+    assert type(kept) is int
+    assert kept == value
+
+
+@pytest.mark.parametrize("value", NOT_EXACT_INTEGERS, ids=NOT_EXACT_IDS)
+def test_a_dropped_error_code_leaves_the_category_to_the_other_code(value: object) -> None:
+    alone = ErrorInfo.from_exception(_coded_error(errno_value=value))
+    assert socket_error_category(alone) is ErrorCategory.OTHER
+    beside = ErrorInfo.from_exception(_coded_error(errno_value=value, winerror_value=10065))
+    assert socket_error_category(beside) is ErrorCategory.HOST_UNREACHABLE
