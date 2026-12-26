@@ -6,7 +6,7 @@ import socket
 import threading
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -21,7 +21,16 @@ from netsentinel.errors import (
     TargetSpecError,
     ValidationError,
 )
-from netsentinel.models import BannerInfo, BannerStatus, ScanResult, ScanStatus, Target
+from netsentinel.models import (
+    BannerInfo,
+    BannerStatus,
+    ScanResult,
+    ScanStatus,
+    ScanSummary,
+    SkippedAddress,
+    Target,
+)
+from netsentinel.profiles import profile_ports
 from netsentinel.resolver import resolve_literal
 from netsentinel.service import ScanDeps, ScanInterrupted, ScanRequest, run_scan
 
@@ -1315,3 +1324,172 @@ def test_ctrl_c_during_the_banner_notice_reads_nothing_and_keeps_the_ports(
     assert partial.banner_interrupted is True
     assert [r.banner for r in partial.results] == [BannerInfo(BannerStatus.INTERRUPTED)] * 3
     assert len(net.sockets) == 3
+
+
+# --- every summary path keeps every summary field (P5.3 step 0) -----------------
+#
+# A scan builds its ScanSummary in one of four places: the scan finished, the
+# scan was interrupted with one worker, the scan was interrupted with several
+# workers, or banner collection was interrupted. Each scenario below scans a
+# /30 range (so two addresses are skipped) with a profile, and checks every
+# field of the summary, plus the exception chain of an interrupted scan.
+
+_T0 = datetime(2026, 1, 1, tzinfo=UTC)
+_RANGE = "10.0.0.0/30"
+_QUICK = profile_ports("quick")
+_RANGE_SKIPPED = (
+    SkippedAddress(_RANGE, "10.0.0.0", "network"),
+    SkippedAddress(_RANGE, "10.0.0.3", "broadcast"),
+)
+_PLANNED = [(address, port) for address in ("10.0.0.1", "10.0.0.2") for port in _QUICK]
+_SUMMARY_FIELDS = [
+    "started_at",
+    "finished_at",
+    "results",
+    "interrupted",
+    "skipped",
+    "banner_interrupted",
+    "profile",
+    "hosts",
+]
+
+
+def _range_request(*, workers: int = 1, banner: bool = False) -> ScanRequest:
+    return ScanRequest(
+        (_RANGE,), _QUICK, ScanConfig(workers=workers, banner=banner), profile="quick"
+    )
+
+
+def _rows(summary: ScanSummary) -> list[tuple[Any, ...]]:
+    """Every result field except the probe's duration, which threads can vary."""
+    return [
+        (r.target, r.address, r.port, r.status, r.error, r.service, r.banner)
+        for r in summary.results
+    ]
+
+
+def _check_summary_fields(
+    summary: ScanSummary, *, interrupted: bool, banner_interrupted: bool = False
+) -> None:
+    """The fields every path must set the same way (results are checked apart).
+
+    The field list is pinned so a new ScanSummary field cannot be added
+    without deciding here how every path sets it.
+    """
+    assert [f.name for f in dataclasses.fields(ScanSummary)] == _SUMMARY_FIELDS
+    assert summary.started_at == _T0  # read once, when planning starts
+    assert summary.finished_at == _T0 + timedelta(seconds=1)  # read once, at the end
+    assert summary.interrupted is interrupted
+    assert summary.banner_interrupted is banner_interrupted
+    assert summary.skipped == _RANGE_SKIPPED
+    assert summary.profile == "quick"
+    assert summary.hosts is None  # only run_scan adds hosts, and only with --discover
+
+
+def _check_chain(info: pytest.ExceptionInfo[ScanInterrupted]) -> None:
+    cause = info.value.__cause__
+    assert type(cause) is KeyboardInterrupt
+
+
+def _expected_row(
+    address: str, port: int, open_ports: dict[tuple[str, int], BannerInfo | None]
+) -> tuple[Any, ...]:
+    if (address, port) in open_ports:
+        service_name = {21: "ftp", 22: "ssh"}[port]
+        return (
+            _RANGE,
+            address,
+            port,
+            ScanStatus.OPEN,
+            None,
+            service_name,
+            open_ports[address, port],
+        )
+    return (_RANGE, address, port, ScanStatus.CLOSED, None, None, None)
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize("banner", [False, True])
+def test_a_finished_scan_keeps_every_summary_field(
+    fake_network: Callable[..., Any], fixed_now: Any, workers: int, banner: bool
+) -> None:
+    net = fake_network(
+        {("10.0.0.1", 22): None, ("10.0.0.2", 21): None},
+        replies={("10.0.0.1", 22): [b"SSH-2.0-x\r\n"], ("10.0.0.2", 21): [b""]},
+    )
+    summary = run_scan(
+        _range_request(workers=workers, banner=banner), _deps(net=net, now=fixed_now)
+    )
+    _check_summary_fields(summary, interrupted=False)
+    ssh = BannerInfo(BannerStatus.RECEIVED, b"SSH-2.0-x\r\n") if banner else None
+    ftp = BannerInfo(BannerStatus.NO_DATA) if banner else None
+    open_ports = {("10.0.0.1", 22): ssh, ("10.0.0.2", 21): ftp}
+    assert _rows(summary) == [_expected_row(a, p, open_ports) for a, p in _PLANNED]
+
+
+@pytest.mark.parametrize("banner", [False, True])
+def test_an_interrupted_single_worker_scan_keeps_every_summary_field(
+    fake_network: Callable[..., Any], fixed_now: Any, banner: bool
+) -> None:
+    net = fake_network({("10.0.0.1", 22): None, ("10.0.0.2", 21): KeyboardInterrupt})
+    with pytest.raises(ScanInterrupted) as info:
+        run_scan(_range_request(banner=banner), _deps(net=net, now=fixed_now))
+    _check_chain(info)
+    partial = info.value.summary
+    _check_summary_fields(partial, interrupted=True)
+    # Every probe before the interrupted one, in order; with --banner the open
+    # port's banner was requested but never read.
+    ssh = BannerInfo(BannerStatus.INTERRUPTED) if banner else None
+    open_ports: dict[tuple[str, int], BannerInfo | None] = {("10.0.0.1", 22): ssh}
+    assert _rows(partial) == [_expected_row("10.0.0.1", p, open_ports) for p in _QUICK]
+
+
+@pytest.mark.parametrize("banner", [False, True])
+def test_an_interrupted_multi_worker_scan_keeps_every_summary_field(
+    fake_network: Callable[..., Any], fixed_now: Any, banner: bool
+) -> None:
+    net = fake_network({("10.0.0.1", 22): None, ("10.0.0.2", 21): KeyboardInterrupt})
+    with pytest.raises(ScanInterrupted) as info:
+        run_scan(_range_request(workers=2, banner=banner), _deps(net=net, now=fixed_now))
+    _check_chain(info)
+    partial = info.value.summary
+    _check_summary_fields(partial, interrupted=True)
+    # Which probes beside the interrupted one finish depends on the threads;
+    # every row kept is a planned probe, in plan order, and correct.
+    rows = _rows(partial)
+    endpoints = [(row[1], row[2]) for row in rows]
+    assert ("10.0.0.2", 21) not in endpoints
+    assert endpoints == [pair for pair in _PLANNED if pair in set(endpoints)]
+    ssh = BannerInfo(BannerStatus.INTERRUPTED) if banner else None
+    open_ports: dict[tuple[str, int], BannerInfo | None] = {("10.0.0.1", 22): ssh}
+    assert rows == [_expected_row(a, p, open_ports) for a, p in endpoints]
+    # Sockets are created in plan order and running probes are drained, so a
+    # probe planned before the interrupted one always completes (_dispatch).
+    assert ("10.0.0.1", 22) in endpoints
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_an_interrupted_banner_collection_keeps_every_summary_field(
+    fake_network: Callable[..., Any], fixed_now: Any, workers: int
+) -> None:
+    net = fake_network(
+        {("10.0.0.1", 22): None, ("10.0.0.2", 21): None, ("10.0.0.2", 22): None},
+        replies={
+            ("10.0.0.1", 22): [b"SSH-2.0-x\r\n"],
+            ("10.0.0.2", 21): [KeyboardInterrupt],
+        },
+    )
+    with pytest.raises(ScanInterrupted) as info:
+        run_scan(_range_request(workers=workers, banner=True), _deps(net=net, now=fixed_now))
+    _check_chain(info)
+    partial = info.value.summary
+    _check_summary_fields(partial, interrupted=True, banner_interrupted=True)
+    # Every port result is kept; the banner read before the interrupt is kept,
+    # and the interrupted read and the one after it are marked INTERRUPTED.
+    interrupted = BannerInfo(BannerStatus.INTERRUPTED)
+    open_ports = {
+        ("10.0.0.1", 22): BannerInfo(BannerStatus.RECEIVED, b"SSH-2.0-x\r\n"),
+        ("10.0.0.2", 21): interrupted,
+        ("10.0.0.2", 22): interrupted,
+    }
+    assert _rows(partial) == [_expected_row(a, p, open_ports) for a, p in _PLANNED]
