@@ -380,3 +380,80 @@ def test_layering_has_no_cycles() -> None:
 
     for module in graph:
         visit(module)
+
+
+# --- the plan/execute boundary (P5.3) ---------------------------------------------
+#
+# Execution may only connect to what planning approved: it must never parse,
+# resolve or safety-check a target again, which could widen the scan. The
+# modules execution uses are kept away from the planning modules by
+# ALLOWED_IMPORTS; inside service.py, the functions execution reaches must
+# not use what the planning modules provide, nor DNS through ScanDeps.
+
+PLANNING_MODULES = frozenset({"validator", "resolver", "safety"})
+EXECUTION_MODULES = ("scanner", "_dispatch", "_banner", "_ratelimit", "known_ports", "discovery")
+
+
+def _service_functions() -> tuple[ast.Module, dict[str, ast.FunctionDef]]:
+    tree = ast.parse((PACKAGE_DIR / "service.py").read_text(encoding="utf-8"))
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    return tree, functions
+
+
+def _planning_imports(tree: ast.Module) -> set[str]:
+    """Every name service.py imports from a planning module."""
+    return {
+        alias.asname or alias.name
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom)
+        and node.module is not None
+        and node.module.split(".")[-1] in PLANNING_MODULES
+        for alias in node.names
+    }
+
+
+def _reachable(start: str, functions: dict[str, ast.FunctionDef]) -> set[str]:
+    """The module-level functions ``start`` refers to, directly or through others."""
+    found: set[str] = set()
+    pending = [start]
+    while pending:
+        name = pending.pop()
+        if name in found:
+            continue
+        found.add(name)
+        pending.extend(
+            node.id
+            for node in ast.walk(functions[name])
+            if isinstance(node, ast.Name) and node.id in functions
+        )
+    return found
+
+
+def _uses(names: set[str], functions: dict[str, ast.FunctionDef], forbidden: set[str]) -> set[str]:
+    """``function: name`` for each use of a forbidden name or of DNS."""
+    return {
+        f"{name}: {node.id if isinstance(node, ast.Name) else node.attr}"
+        for name in names
+        for node in ast.walk(functions[name])
+        if (isinstance(node, ast.Name) and node.id in forbidden)
+        or (isinstance(node, ast.Attribute) and node.attr == "getaddrinfo")
+    }
+
+
+def test_execution_modules_never_import_planning_modules() -> None:
+    for module in EXECUTION_MODULES:
+        assert ALLOWED_IMPORTS[module].isdisjoint(PLANNING_MODULES), module
+
+
+def test_execution_never_parses_resolves_or_safety_checks_again() -> None:
+    tree, functions = _service_functions()
+    forbidden = _planning_imports(tree)
+    assert {"resolve", "check_target", "parse_targets"} <= forbidden
+    execution = _reachable("_execute_plan", functions)
+    assert "_plan_scan" not in execution
+    assert _uses(execution, functions, forbidden) == set()
+    # The same check finds what planning uses, so it is not vacuous.
+    planning = _reachable("_plan_scan", functions)
+    found = _uses(planning, functions, forbidden)
+    assert {"_resolve_specs: resolve", "_resolve_specs: getaddrinfo"} <= found
+    assert "_approve: check_target" in found
