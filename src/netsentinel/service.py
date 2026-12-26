@@ -66,7 +66,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from netsentinel._banner import grab_banner
-from netsentinel._dispatch import Notice, run_concurrent
+from netsentinel._dispatch import DispatchOutcome, Notice, run_concurrent
 from netsentinel._ratelimit import _Pacer, _StartGate, new_gate
 from netsentinel.config import (
     DEFAULT_RATE,
@@ -492,19 +492,37 @@ def _name_services(results: Sequence[ScanResult]) -> tuple[ScanResult, ...]:
     )
 
 
-def _execute_plan(plan: _ScanPlan, deps: ScanDeps, now: Callable[[], datetime]) -> ScanSummary:
-    """Step 5: connect only to the stored addresses, in plan order.
+def _summary(
+    plan: _ScanPlan,
+    now: Callable[[], datetime],
+    results: tuple[ScanResult, ...],
+    *,
+    interrupted: bool = False,
+    banner_interrupted: bool = False,
+) -> ScanSummary:
+    """The summary of a scan, finished or interrupted; the only place one is built.
 
-    One start gate paces every socket creation of the scan. Completed results
-    survive Ctrl+C; the gate is cancelled first, so no further socket can be
-    created.
-
-    Raises:
-        ScanInterrupted: Ctrl+C during scanning; carries the partial results.
+    ``finished_at`` is read here, once, after the last probe or banner read.
     """
-    gate = new_gate(plan.rate, deps.pacer, plan.workers)
-    if plan.workers > 1:
-        return _execute_concurrently(plan, deps, now, gate)
+    return ScanSummary(
+        started_at=plan.started_at,
+        finished_at=now(),
+        results=results,
+        interrupted=interrupted,
+        skipped=plan.skipped,
+        banner_interrupted=banner_interrupted,
+        profile=plan.profile,
+    )
+
+
+def _run_sequential(plan: _ScanPlan, deps: ScanDeps, gate: _StartGate) -> DispatchOutcome:
+    """Step 5 with one worker: probe in the calling thread, in plan order.
+
+    Results are kept one at a time, so every result completed before a
+    Ctrl+C survives it. On Ctrl+C the gate is cancelled at once, so no
+    further socket can be created, and the interrupt is returned in the
+    outcome, as ``run_concurrent`` does.
+    """
     results: list[ScanResult] = []
     try:
         for item in plan.items:
@@ -523,77 +541,46 @@ def _execute_plan(plan: _ScanPlan, deps: ScanDeps, now: Callable[[], datetime]) 
                 results.append(result)  # noqa: PERF402
     except KeyboardInterrupt as exc:
         gate.cancel()
-        partial = ScanSummary(
-            started_at=plan.started_at,
-            finished_at=now(),
-            results=_banners_interrupted(plan, _name_services(results)),
-            interrupted=True,
-            skipped=plan.skipped,
-            profile=plan.profile,
-        )
-        raise ScanInterrupted(partial) from exc
-
-    return _finish(plan, deps, now, gate, _name_services(results))
+        return DispatchOutcome(tuple(results), exc)
+    return DispatchOutcome(tuple(results))
 
 
-def _execute_concurrently(
-    plan: _ScanPlan, deps: ScanDeps, now: Callable[[], datetime], gate: _StartGate
-) -> ScanSummary:
-    """Step 5 with several workers; see ``_dispatch`` for the guarantees.
+def _execute_plan(plan: _ScanPlan, deps: ScanDeps, now: Callable[[], datetime]) -> ScanSummary:
+    """Steps 5 and 6: connect only to the stored addresses, in plan order.
 
-    ``finished_at`` is read only after every worker thread has finished.
+    One start gate paces every socket creation of the scan, probes and
+    banner reads alike. One worker probes in the calling thread
+    (``_run_sequential``); several run in worker threads (``run_concurrent``,
+    see ``_dispatch``). Both return the results in plan order and any
+    interrupt, with the gate already cancelled; everything after that is
+    shared. ``finished_at`` is read only after every worker thread has
+    finished.
 
     Raises:
-        ScanInterrupted: Ctrl+C during scanning; carries every completed
-            result in plan order, and each placeholder whose earlier probes
-            all completed.
+        ScanInterrupted: Ctrl+C during scanning or banner collection;
+            carries the partial results.
     """
-    outcome = run_concurrent(
-        plan.items,
-        plan.ports,
-        workers=plan.workers,
-        timeout=plan.timeout,
-        gate=gate,
-        socket_factory=deps.socket_factory,
-        clock=deps.clock,
-        notice=deps.notice,
-    )
+    gate = new_gate(plan.rate, deps.pacer, plan.workers)
+    if plan.workers > 1:
+        outcome = run_concurrent(
+            plan.items,
+            plan.ports,
+            workers=plan.workers,
+            timeout=plan.timeout,
+            gate=gate,
+            socket_factory=deps.socket_factory,
+            clock=deps.clock,
+            notice=deps.notice,
+        )
+    else:
+        outcome = _run_sequential(plan, deps, gate)
     results = _name_services(outcome.results)
     if outcome.interrupt is not None:
-        summary = ScanSummary(
-            started_at=plan.started_at,
-            finished_at=now(),
-            results=_banners_interrupted(plan, results),
-            interrupted=True,
-            skipped=plan.skipped,
-            profile=plan.profile,
-        )
-        raise ScanInterrupted(summary) from outcome.interrupt
-    return _finish(plan, deps, now, gate, results)
-
-
-def _finish(
-    plan: _ScanPlan,
-    deps: ScanDeps,
-    now: Callable[[], datetime],
-    gate: _StartGate,
-    results: tuple[ScanResult, ...],
-) -> ScanSummary:
-    """Build the summary of a scan that finished, collecting banners first
-    if they were requested. ``finished_at`` is read after the last banner.
-
-    Raises:
-        ScanInterrupted: Ctrl+C during banner collection.
-    """
+        partial = _summary(plan, now, _banners_interrupted(plan, results), interrupted=True)
+        raise ScanInterrupted(partial) from outcome.interrupt
     if plan.banner:
         results = _collect_banners(plan, results, deps, gate, now)
-    return ScanSummary(
-        started_at=plan.started_at,
-        finished_at=now(),
-        results=results,
-        skipped=plan.skipped,
-        profile=plan.profile,
-    )
+    return _summary(plan, now, results)
 
 
 def _is_banner_candidate(result: ScanResult) -> bool:
@@ -720,15 +707,7 @@ def _collect_banners(
         gate.cancel()
         for index in to_read[done:]:
             rows[index] = _with_banner(rows[index], BannerStatus.INTERRUPTED)
-        summary = ScanSummary(
-            started_at=plan.started_at,
-            finished_at=now(),
-            results=tuple(rows),
-            interrupted=True,
-            skipped=plan.skipped,
-            banner_interrupted=True,
-            profile=plan.profile,
-        )
+        summary = _summary(plan, now, tuple(rows), interrupted=True, banner_interrupted=True)
         raise ScanInterrupted(summary) from exc
     _log.debug(
         "banner collection: %d read, %d skipped for the connection limit",
