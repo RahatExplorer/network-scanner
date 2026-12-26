@@ -24,6 +24,8 @@ so the run can never pass silently. Review the diff before accepting it.
 """
 
 import copy
+import csv
+import enum
 import importlib.resources
 import io
 import json
@@ -37,7 +39,6 @@ from typing import Any
 import pytest
 
 from netsentinel import __version__, cli, reporter
-from netsentinel.errors import ReportError
 from netsentinel.models import (
     BANNER_NOT_REQUESTED,
     BannerInfo,
@@ -682,34 +683,116 @@ def test_the_schema_rejects_a_changed_host_discovery_report(mutation: str) -> No
         _validate_report(data)
 
 
-class _BooleanWinerror(OSError):
-    """An exotic exception whose ``winerror`` is a boolean."""
+class _Code(enum.IntEnum):
+    UNREACHABLE = 10065
 
-    winerror = True
+
+class _MyInt(int):
+    pass
+
+
+def _coded_error(errno_value: object = None, winerror_value: object = None) -> OSError:
+    """An exception carrying arbitrary ``errno`` and ``winerror`` values,
+    as a custom or unusual exception might."""
+    exc = OSError("odd failure")
+    # By name: OSError has no winerror attribute outside Windows.
+    for name, value in (("errno", errno_value), ("winerror", winerror_value)):
+        setattr(exc, name, value)
+    return exc
+
+
+_ODD_CODES = [
+    ("errno", True),
+    ("errno", False),
+    ("winerror", True),
+    ("winerror", False),
+    ("winerror", _Code.UNREACHABLE),
+    ("errno", _MyInt(13)),
+]
 
 
 @pytest.mark.parametrize(
-    ("code", "exc"),
-    [("errno", OSError(True, "odd")), ("winerror", _BooleanWinerror("odd"))],
-    ids=["errno", "winerror"],
+    ("code", "value"),
+    _ODD_CODES,
+    ids=["errno-True", "errno-False", "winerror-True", "winerror-False", "IntEnum", "int-subclass"],
 )
-def test_known_deviation_f07_a_boolean_error_code_is_outside_the_schema(
-    code: str, exc: OSError
+def test_f07_an_error_code_that_is_not_an_exact_integer_is_reported_as_null(
+    code: str, value: object
 ) -> None:
-    """F-07 (open, current behaviour pinned): an exception whose ``errno`` or
-    ``winerror`` is a boolean is reported as a JSON boolean, which the schema
-    (integer or null) refuses. Nothing in the standard library raises such an
-    error; the CSV report refuses it outright. A later phase fixes the runtime.
+    """F-07 (fixed in P5.4): a custom or unusual exception's ``errno`` or
+    ``winerror`` that is not exactly an ``int`` (a boolean, an ``IntEnum``, an
+    ``int`` subclass) is recorded as no code, in port and banner errors alike.
+    The JSON report then matches the schema and the CSV report is written.
     """
-    result = ScanResult(
-        "localhost", "127.0.0.1", 22, ScanStatus.ERROR, 1.0, ErrorInfo.from_exception(exc)
+    error = ErrorInfo.from_exception(_coded_error(**{f"{code}_value": value}))
+    probe = ScanResult("localhost", "127.0.0.1", 22, ScanStatus.ERROR, 1.0, error)
+    banner = ScanResult(
+        "localhost",
+        "127.0.0.1",
+        80,
+        ScanStatus.OPEN,
+        1.0,
+        service="http",
+        banner=BannerInfo(BannerStatus.ERROR, error=error),
     )
-    data = json.loads(format_json(ScanSummary(START, END, (result,))))
-    assert data["results"][0]["error"][code] is True
-    with pytest.raises(SchemaError, match=code):
+    summary = ScanSummary(START, END, (probe, banner))
+    data = json.loads(format_json(summary))
+    _validate_report(data)
+    port_error, banner_error = data["results"][0]["error"], data["results"][1]["banner_error"]
+    for reported in (port_error, banner_error):
+        assert reported == {
+            "type": "OSError",
+            "message": "odd failure",
+            "errno": None,
+            "winerror": None,
+            "category": "other",
+        }
+    rows = list(csv.DictReader(io.StringIO(render(summary, "csv"))))
+    assert [(r["errno"], r["winerror"], r["error_category"]) for r in rows] == [
+        ("", "", "other"),
+        ("", "", ""),
+    ]
+    assert (rows[1]["banner_error_type"], rows[1]["banner_error_category"]) == ("OSError", "other")
+
+
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+def test_f07_scan_and_banner_errors_with_odd_codes_give_valid_reports(
+    fmt: str,
+    fake_dns: Callable[..., Any],
+    fake_network: Callable[..., Any],
+    fixed_now: Callable[[], datetime],
+) -> None:
+    """Through the real probe and banner code, with fake sockets: a boolean
+    ``errno`` beside a real ``winerror`` keeps the real code and its category."""
+    net = fake_network(
+        {
+            ("127.0.0.1", 22): _coded_error(errno_value=True, winerror_value=10065),
+            ("127.0.0.1", 80): None,
+        },
+        replies={("127.0.0.1", 80): [_coded_error(_Code.UNREACHABLE, False)]},
+    )
+    out, err = io.StringIO(), io.StringIO()
+    deps = ScanDeps(getaddrinfo=fake_dns(), socket_factory=net, now=fixed_now, clock=_StepClock())
+    argv = ["-p", "22,80", "--banner", "--format", fmt, "127.0.0.1"]
+    assert cli.main(argv, stdout=out, stderr=err, deps=deps) == 0, err.getvalue()
+    if fmt == "json":
+        data = json.loads(out.getvalue())
         _validate_report(data)
-    with pytest.raises(ReportError):
-        render(ScanSummary(START, END, (result,)), "csv")
+        port, opened = data["results"]
+        assert (port["status"], port["error"]["category"]) == ("error", "host_unreachable")
+        assert (port["error"]["errno"], port["error"]["winerror"]) == (None, 10065)
+        assert opened["banner_status"] == "error"
+        assert opened["banner_error"]["errno"] is None
+        assert opened["banner_error"]["winerror"] is None
+        assert opened["banner_error"]["category"] == "other"
+    else:
+        port, opened = csv.DictReader(io.StringIO(out.getvalue()))
+        assert (port["errno"], port["winerror"], port["error_category"]) == (
+            "",
+            "10065",
+            "host_unreachable",
+        )
+        assert (opened["banner_status"], opened["banner_error_category"]) == ("error", "other")
 
 
 def test_every_schema_pattern_is_anchored_at_both_ends() -> None:

@@ -18,6 +18,25 @@ A Python TCP network scanner built for learning cybersecurity fundamentals.
   banner pacing on Windows, escaped argument errors).
 
 Phase 5 (reliability and architectural consolidation) is in progress.
+Merged so far:
+
+- P5.1: oversized scans of literal addresses and ranges are refused before
+  any DNS lookup; if the report file cannot be written, the error goes to
+  stderr and the report to stdout instead; report files are created
+  owner-only (0600) on POSIX.
+- P5.2: the text, JSON and CSV report formats are documented in
+  [docs/report-formats.md](docs/report-formats.md), the JSON report has a
+  JSON Schema shipped with the package, and reference reports in
+  `tests/golden/` pin the exact output.
+- P5.3: an internal refactor of the scan pipeline, with no change in
+  behaviour; tests now check every summary field on every finished and
+  interrupted path, and that the scan never parses, resolves or
+  safety-checks a target again once planning is done.
+
+P5.4 (in review) fixes finding F-07: an `errno` or `winerror` taken from an
+exception that is not exactly an integer (such as a boolean) is now
+reported as `null`. Error codes taken from exceptions therefore stay valid
+under the JSON schema and no longer stop the CSV report from being written.
 
 NetSentinel is a TCP connect scanner: it reports whether each port accepted
 a connection, and names the service conventionally used on each open port's

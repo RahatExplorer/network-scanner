@@ -117,6 +117,15 @@ Error categories: `resolution_failed`, `resolution_timeout`,
 `address_unavailable`, `host_unreachable`, `network_unreachable`,
 `connection_refused`, `connection_reset` (sockets) and `other`.
 
+Error codes: `errno` and `winerror` are always an integer or `null`.
+`ErrorInfo.from_exception()` takes a code from the exception only when
+its value is exactly an `int`. A boolean, an `IntEnum` or another `int`
+subclass, which only a custom or unusual exception would carry, is
+recorded as `null`; the error's type, message and category are kept,
+and the category then comes from the other code, or is `other`. (This
+was finding F-07: such a value used to break the schema and stop the CSV
+report from being written.)
+
 Host objects (`host_discovery.hosts`): `target`, `address` (or `null`),
 `classification` (`tcp_responsive`, `tcp_response_observed`,
 `no_response_observed`, `inconclusive`), the counts `ports_planned`,
@@ -135,17 +144,6 @@ Host objects (`host_discovery.hosts`): `target`, `address` (or `null`),
 - Existing keys keep their names, order, types and meaning.
 - Removing, renaming or redefining a key, or changing its type, increases
   `schema_version`.
-
-Known deviation (F-07, open):
-
-- *Current behaviour:* if a custom or unusual exception's `errno` or
-  `winerror` is a boolean, the JSON report writes it as `true` or `false`.
-  No standard-library error does this. The schema allows only an integer or
-  `null` there, so such a report fails validation. The CSV report refuses
-  the value, and no CSV report is written.
-- *Planned fix (a later phase, not yet made):* record a boolean code as
-  `null`, so every report matches the schema. The tests pin the current
-  behaviour until then.
 
 ## CSV
 
