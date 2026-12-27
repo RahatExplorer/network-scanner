@@ -1012,12 +1012,13 @@ def test_lowest_plan_position_exception_is_reraised_after_draining(run: int) -> 
 
 
 def test_an_exception_in_the_calling_thread_wins(scripted_wait: ScriptedWait) -> None:
-    net = GatedNetwork({(A, 2): ValueError("job")}, hold=[(A, 1)])
+    net = GatedNetwork({(A, 2): ValueError("job")}, hold=[(A, 1), (A, 2)])
     scan = ScanThread(_request([A], (1, 2), 2), ScanDeps(socket_factory=net)).begin()
     assert net.event("connect", (A, 1)).wait(REAL_LIMIT)
+    assert net.event("connect", (A, 2)).wait(REAL_LIMIT)  # both running, neither finished
     scripted_wait.arm(RuntimeError("main"))
-    scripted_wait.wait_for_calls(scripted_wait.calls + 2)
-    net.release((A, 1))
+    scripted_wait.wait_for_calls(scripted_wait.calls + 2)  # raised while collecting, then draining
+    net.release((A, 1), (A, 2))
     scan.finish()
     assert isinstance(scan.error, RuntimeError)
     assert str(scan.error) == "main"
