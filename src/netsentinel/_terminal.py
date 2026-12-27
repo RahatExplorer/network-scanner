@@ -145,18 +145,18 @@ def enable_ansi(kernel32: Kernel32 | None) -> Callable[[], None] | None:
 
 def system_kernel32() -> Kernel32 | None:
     """The real Windows console functions; ``None`` outside Windows."""
-    if sys.platform != "win32":
-        return None
-    from ctypes import wintypes  # noqa: PLC0415 - Windows only
+    kernel32: Kernel32 | None = None
+    if sys.platform == "win32":
+        from ctypes import wintypes  # noqa: PLC0415 - Windows only
 
-    dll = ctypes.WinDLL("kernel32", use_last_error=True)
-    dll.GetStdHandle.argtypes = (wintypes.DWORD,)  # STD_ERROR_HANDLE (-12) as a DWORD
-    dll.GetStdHandle.restype = wintypes.HANDLE  # a pointer-sized handle, not an int
-    dll.GetConsoleMode.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
-    dll.GetConsoleMode.restype = wintypes.BOOL
-    dll.SetConsoleMode.argtypes = (wintypes.HANDLE, wintypes.DWORD)
-    dll.SetConsoleMode.restype = wintypes.BOOL
-    kernel32: Kernel32 = dll
+        dll = ctypes.WinDLL("kernel32", use_last_error=True)
+        dll.GetStdHandle.argtypes = (wintypes.DWORD,)  # STD_ERROR_HANDLE (-12) as a DWORD
+        dll.GetStdHandle.restype = wintypes.HANDLE  # a pointer-sized handle, not an int
+        dll.GetConsoleMode.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        dll.GetConsoleMode.restype = wintypes.BOOL
+        dll.SetConsoleMode.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        dll.SetConsoleMode.restype = wintypes.BOOL
+        kernel32 = dll
     return kernel32
 
 
