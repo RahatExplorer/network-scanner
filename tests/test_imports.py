@@ -24,8 +24,10 @@ PACKAGE_DIR = SRC / "netsentinel"
 EXPECTED_MODULES = {
     "netsentinel",
     "netsentinel._banner",
+    "netsentinel._branding",
     "netsentinel._dispatch",
     "netsentinel._ratelimit",
+    "netsentinel._terminal",
     "netsentinel.__main__",
     "netsentinel.cli",
     "netsentinel.config",
@@ -176,6 +178,12 @@ def _source_files() -> list[Path]:
     return sorted(PACKAGE_DIR.glob("*.py"))
 
 
+# The one exception: _terminal.py reads os.environ, in one function that keeps
+# only the four terminal variables in _terminal.ENVIRONMENT_VARIABLES (see
+# test_only_the_terminal_module_reads_the_environment).
+ALLOWED_BANNED_ATTRIBUTES = {"_terminal.py": {("os", "environ")}}
+
+
 @pytest.mark.parametrize("path", _source_files(), ids=lambda p: p.name)
 def test_no_banned_calls_or_attributes(path: Path) -> None:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -191,9 +199,33 @@ def test_no_banned_calls_or_attributes(path: Path) -> None:
             isinstance(node, ast.Attribute)
             and isinstance(node.value, ast.Name)
             and (node.value.id, node.attr) in BANNED_ATTRIBUTES
+            and (node.value.id, node.attr) not in ALLOWED_BANNED_ATTRIBUTES.get(path.name, set())
         ):
             problems.append(f"line {node.lineno}: {node.value.id}.{node.attr}")
     assert problems == []
+
+
+def test_only_the_terminal_module_reads_the_environment() -> None:
+    """os.environ appears once in the package, inside _terminal_environ."""
+    path = PACKAGE_DIR / "_terminal.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    uses = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and (node.value.id, node.attr) == ("os", "environ")
+    ]
+    (function,) = (
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_terminal_environ"
+    )
+    assert uses
+    assert all(use in set(ast.walk(function)) for use in uses)
+    from netsentinel import _terminal
+
+    assert _terminal.ENVIRONMENT_VARIABLES == ("NO_COLOR", "TERM", "COLORTERM", "WT_SESSION")
 
 
 # Socket methods that transmit data (or wrap the socket in a writable file).
@@ -305,6 +337,8 @@ ALLOWED_IMPORTS = {
     "resolver": {"errors", "config", "models"},
     "safety": {"errors", "config", "models"},
     "_ratelimit": set(),
+    "_terminal": set(),
+    "_branding": {"_terminal"},
     "_banner": {"config", "models", "scanner", "_ratelimit"},
     "_dispatch": {"models", "scanner", "_ratelimit"},
     "scanner": {"errors", "config", "models", "_ratelimit"},
@@ -326,6 +360,8 @@ ALLOWED_IMPORTS = {
     },
     "cli": {
         "__init__",
+        "_branding",
+        "_terminal",
         "errors",
         "config",
         "models",

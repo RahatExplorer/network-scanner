@@ -6,16 +6,21 @@ import json
 import logging
 import math
 import os
+import re
 import socket
 import stat
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
 
 from netsentinel import __version__, cli
+from netsentinel._branding import Layout, logo_frames, static_logo
+from netsentinel._terminal import ColourMode, TerminalDeps
 from netsentinel.reporter import sanitize_ascii
 from netsentinel.service import ScanDeps
 
@@ -2014,6 +2019,9 @@ def test_no_new_command_line_options() -> None:
             "--show-closed",
             "-v",
             "--verbose",
+            "--no-logo",
+            "--no-animation",
+            "--no-color",
         ]
     )
 
@@ -2312,3 +2320,756 @@ def test_report_files_stay_ordinary_writable_files_on_windows(
     assert result.code == 0
     assert not target.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY
     assert os.access(target, os.W_OK)
+
+
+# --- startup logo (P6.1) --------------------------------------------------------------
+#
+# The logo is decided from the streams and the injected terminal access only:
+# a run with io.StringIO streams (every other test in this file) never sees it.
+
+_COLOUR = re.compile(r"\x1b\[[0-9;]*m")
+_WORDMARK = "N E T S E N T I N E L"
+_VT = 0x0004
+_STATIC = static_logo(logo_frames(__version__, ColourMode.NONE, Layout.ASCII, 100))
+
+
+class _Tty(io.StringIO):
+    """A stream that says it is an interactive terminal (with no encoding: ASCII art)."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+class _Utf8Tty(_Tty):
+    """A UTF-8 terminal, as Python's Windows console streams and most others are."""
+
+    @property
+    def encoding(self) -> str:  # type: ignore[override]
+        return "utf-8"
+
+
+class _Cp1252Tty(_Tty):
+    @property
+    def encoding(self) -> str:  # type: ignore[override]
+        return "cp1252"
+
+
+class _BrokenTty(io.StringIO):
+    def isatty(self) -> bool:
+        raise OSError("the console went away")
+
+
+class _FailingTty(_Tty):
+    """A terminal whose first ``failures`` writes fail."""
+
+    def __init__(self, failures: int) -> None:
+        super().__init__()
+        self.failures = failures
+
+    def write(self, text: str) -> int:
+        if self.failures:
+            self.failures -= 1
+            raise OSError("console write failed")
+        return super().write(text)
+
+
+class _Console:
+    """Fake Windows console functions; the mode lives in memory."""
+
+    def __init__(self, mode: int = 0x3, *, get_ok: bool = True) -> None:
+        self.mode = mode
+        self.get_ok = get_ok
+        self.modes: list[int] = []
+
+    def GetStdHandle(self, std_handle: int, /) -> Any:
+        return 7
+
+    def GetConsoleMode(self, handle: Any, mode: Any, /) -> Any:
+        if not self.get_ok:
+            return 0
+        mode.contents.value = self.mode
+        return 1
+
+    def SetConsoleMode(self, handle: Any, mode: int, /) -> Any:
+        self.mode = mode
+        self.modes.append(mode)
+        return 1
+
+
+def _fresh_now() -> Callable[[], Any]:
+    """Like the fixed_now fixture, but new for each run, so two runs match exactly."""
+    moments = [datetime(2026, 1, 1, tzinfo=UTC)]
+
+    def now() -> datetime:
+        current = moments[-1]
+        moments.append(current + timedelta(seconds=1))
+        return current
+
+    return now
+
+
+@dataclass(frozen=True)
+class _Startup:
+    code: int
+    out: str
+    err: str
+    sleeps: list[float]
+    events: list[str]
+    console: _Console
+    loads: int  # how often the console functions were asked for
+
+
+@pytest.fixture
+def startup_run(
+    fake_dns: Callable[..., Any], fake_network: Callable[..., Any], fake_clock: Callable[..., Any]
+) -> Callable[..., _Startup]:
+    def _run(
+        argv: list[str],
+        *,
+        out: io.StringIO | None = None,
+        err: io.StringIO | None = None,
+        environ: dict[str, str] | None = None,
+        console: _Console | None = None,
+        kernel32: Callable[[], Any] | None = None,
+        size: Callable[[], tuple[int, int]] = lambda: (100, 40),
+        sleep: Callable[[float], None] | None = None,
+    ) -> _Startup:
+        events: list[str] = []
+        sleeps: list[float] = []
+        loads = 0
+        the_console = console if console is not None else _Console()
+
+        def record_sleep(seconds: float) -> None:
+            events.append("sleep")
+            sleeps.append(seconds)
+            if sleep is not None:
+                sleep(seconds)
+
+        def load() -> Any:
+            nonlocal loads
+            loads += 1
+            return kernel32() if kernel32 is not None else the_console
+
+        dns = fake_dns({"host.test": ["127.0.0.1"]})
+        network = fake_network()
+
+        def getaddrinfo(*args: Any) -> Any:
+            events.append("dns")
+            return dns(*args)
+
+        def socket_factory(family: int, type_: int) -> Any:
+            events.append("socket")
+            return network(family, type_)
+
+        out = out if out is not None else _Tty()
+        err = err if err is not None else _Tty()
+        code = cli.main(
+            argv,
+            stdout=out,
+            stderr=err,
+            deps=ScanDeps(
+                getaddrinfo=getaddrinfo,
+                socket_factory=socket_factory,
+                clock=fake_clock(),
+                now=_fresh_now(),
+            ),
+            terminal=TerminalDeps(
+                environ=environ if environ is not None else {},
+                sleep=record_sleep,
+                kernel32=load,
+                size=size,
+            ),
+        )
+        return _Startup(code, out.getvalue(), err.getvalue(), sleeps, events, the_console, loads)
+
+    return _run
+
+
+def _plain_run(startup_run: Callable[..., _Startup], argv: list[str]) -> _Startup:
+    """The same run with redirected stdout and stderr: no logo, as before P6.1."""
+    return startup_run(argv, out=io.StringIO(), err=io.StringIO())
+
+
+def _logo_shown(err: str) -> bool:
+    return _WORDMARK in _COLOUR.sub("", err)
+
+
+@pytest.mark.parametrize(
+    ("out_tty", "err_tty"), [(True, True), (True, False), (False, True), (False, False)]
+)
+def test_logo_only_when_stdout_and_stderr_are_both_terminals(
+    startup_run: Callable[..., _Startup], out_tty: bool, err_tty: bool
+) -> None:
+    argv = ["-p", "22,80", "127.0.0.1"]
+    plain = _plain_run(startup_run, argv)
+    result = startup_run(
+        argv,
+        out=_Tty() if out_tty else io.StringIO(),
+        err=_Tty() if err_tty else io.StringIO(),
+    )
+    assert result.code == plain.code == 0
+    assert result.out == plain.out
+    if out_tty and err_tty:
+        assert _logo_shown(result.err)
+        assert result.err.endswith(plain.err)
+        assert len(result.sleeps) == 10  # animated
+    else:
+        assert result.err == plain.err
+        assert (result.sleeps, result.loads, result.console.modes) == ([], 0, [])
+
+
+@pytest.mark.parametrize("broken", ["stdout", "stderr"])
+def test_a_failing_isatty_means_no_logo(startup_run: Callable[..., _Startup], broken: str) -> None:
+    argv = ["-p", "22", "127.0.0.1"]
+    plain = _plain_run(startup_run, argv)
+    result = startup_run(
+        argv,
+        out=_BrokenTty() if broken == "stdout" else _Tty(),
+        err=_BrokenTty() if broken == "stderr" else _Tty(),
+    )
+    assert (result.code, result.out, result.err) == (0, plain.out, plain.err)
+    assert result.loads == 0
+
+
+@pytest.mark.parametrize("report_format", ["text", "json", "csv"])
+def test_stdout_is_unchanged_by_the_logo(
+    startup_run: Callable[..., _Startup], report_format: str
+) -> None:
+    argv = ["-p", "22,80", "--format", report_format, "--show-closed", "127.0.0.1"]
+    plain = _plain_run(startup_run, argv)
+    result = startup_run(argv)
+    assert _logo_shown(result.err)
+    assert result.out == plain.out
+    assert "\x1b" not in result.out
+    if report_format == "json":
+        json.loads(result.out)
+
+
+@pytest.mark.parametrize("report_format", ["text", "json", "csv"])
+def test_report_files_are_unchanged_by_the_logo(
+    startup_run: Callable[..., _Startup], work_dir: Path, report_format: str
+) -> None:
+    def argv(name: str) -> list[str]:
+        return ["-p", "22,80", "--format", report_format, "-o", name, "127.0.0.1"]
+
+    plain = _plain_run(startup_run, argv("plain.out"))
+    result = startup_run(argv("tty.out"))
+    assert plain.code == result.code == 0
+    assert result.out == plain.out == ""
+    written = (work_dir / "reports" / "tty.out").read_bytes()
+    assert written == (work_dir / "reports" / "plain.out").read_bytes()
+    assert b"\x1b" not in written
+    assert result.err.endswith(plain.err.replace("plain.out", "tty.out"))
+
+
+def test_no_logo(startup_run: Callable[..., _Startup]) -> None:
+    argv = ["--no-logo", "-p", "22", "127.0.0.1"]
+    plain = _plain_run(startup_run, argv)
+    result = startup_run(argv)
+    assert (result.code, result.out, result.err) == (0, plain.out, plain.err)
+    assert (result.sleeps, result.loads) == ([], 0)
+
+
+def test_no_animation_shows_the_static_logo_in_colour(
+    startup_run: Callable[..., _Startup],
+) -> None:
+    result = startup_run(["--no-animation", "-p", "22", "127.0.0.1"])
+    assert result.code == 0
+    assert result.sleeps == []
+    assert _COLOUR.search(result.err)
+    assert _COLOUR.sub("", result.err).startswith(_STATIC)
+    assert "\x1b[9F" not in result.err  # no redrawing
+    assert "\x1b[?25l" not in result.err  # the cursor is never hidden
+    assert result.console.modes == [0x3 | _VT, 0x3]  # restored
+
+
+@pytest.mark.parametrize(
+    ("flags", "environ"),
+    [(["--no-color"], {}), ([], {"NO_COLOR": "1"}), (["--no-color"], {"COLORTERM": "truecolor"})],
+    ids=["flag", "NO_COLOR", "flag-beats-truecolor"],
+)
+def test_no_color_keeps_the_animation(
+    startup_run: Callable[..., _Startup], flags: list[str], environ: dict[str, str]
+) -> None:
+    result = startup_run([*flags, "-p", "22", "127.0.0.1"], environ=environ)
+    assert result.code == 0
+    assert len(result.sleeps) == 10
+    assert _COLOUR.search(result.err) is None
+    assert "\x1b[9F" in result.err
+    assert result.err.startswith("\x1b[?25l")
+    assert _COLOUR.sub("", result.err).count(_WORDMARK) >= 1
+
+
+def test_an_empty_no_color_leaves_colour_on(startup_run: Callable[..., _Startup]) -> None:
+    result = startup_run(["-p", "22", "127.0.0.1"], environ={"NO_COLOR": ""})
+    assert _COLOUR.search(result.err)
+
+
+def test_truecolor_terminals_get_the_violet_palette(
+    startup_run: Callable[..., _Startup],
+) -> None:
+    result = startup_run(["-p", "22", "127.0.0.1"], environ={"WT_SESSION": "1"})
+    assert "\x1b[38;2;124;58;237m" in result.err  # violet #7C3AED
+
+
+def test_term_dumb_means_no_logo(startup_run: Callable[..., _Startup]) -> None:
+    argv = ["-p", "22", "127.0.0.1"]
+    plain = _plain_run(startup_run, argv)
+    result = startup_run(argv, environ={"TERM": "dumb"})
+    assert (result.code, result.out, result.err) == (0, plain.out, plain.err)
+    assert result.loads == 0
+
+
+@pytest.mark.parametrize(
+    "kernel32",
+    [
+        lambda: _Console(get_ok=False),  # standard error is not a console
+        lambda: (_ for _ in ()).throw(OSError("kernel32 could not be loaded")),
+    ],
+    ids=["no-console-mode", "load-fails"],
+)
+def test_without_ansi_the_static_logo_is_plain_text(
+    startup_run: Callable[..., _Startup], kernel32: Callable[[], Any]
+) -> None:
+    result = startup_run(["-p", "22", "127.0.0.1"], kernel32=kernel32)
+    assert result.code == 0
+    assert result.sleeps == []
+    assert "\x1b" not in result.err
+    assert result.err.startswith(_STATIC)
+
+
+def test_outside_windows_nothing_is_switched(startup_run: Callable[..., _Startup]) -> None:
+    result = startup_run(["-p", "22", "127.0.0.1"], kernel32=lambda: None)
+    assert result.code == 0
+    assert len(result.sleeps) == 10
+    assert _COLOUR.search(result.err)
+
+
+def test_the_console_mode_is_restored_after_the_logo(
+    startup_run: Callable[..., _Startup],
+) -> None:
+    result = startup_run(["-p", "22", "127.0.0.1"])
+    assert result.console.modes == [0x3 | _VT, 0x3]
+    assert result.console.mode == 0x3
+
+
+def test_a_console_already_in_ansi_mode_is_not_touched(
+    startup_run: Callable[..., _Startup],
+) -> None:
+    result = startup_run(["-p", "22", "127.0.0.1"], console=_Console(mode=0x3 | _VT))
+    assert len(result.sleeps) == 10
+    assert result.console.modes == []
+
+
+def test_the_animation_ends_before_any_lookup_or_connection(
+    startup_run: Callable[..., _Startup],
+) -> None:
+    result = startup_run(["-p", "22", "host.test"])
+    assert result.code == 0
+    assert result.events[:10] == ["sleep"] * 10
+    assert result.events[10:] == ["dns", "socket"]
+
+
+def test_ctrl_c_during_the_animation_exits_130_without_scanning(
+    startup_run: Callable[..., _Startup],
+) -> None:
+    calls = 0
+
+    def sleep(_seconds: float) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise KeyboardInterrupt
+
+    result = startup_run(["-p", "22", "host.test"], sleep=sleep)
+    assert result.code == 130
+    assert result.out == ""
+    assert result.err.endswith("\x1b[0m\x1b[?25h\nnetsentinel: interrupted\n")
+    assert "dns" not in result.events
+    assert "socket" not in result.events
+    assert result.console.modes == [0x3 | _VT, 0x3]  # restored on the way out
+
+
+def test_a_safety_refusal_after_the_logo_still_restores_the_console(
+    startup_run: Callable[..., _Startup],
+) -> None:
+    plain = _plain_run(startup_run, ["-p", "80", "8.8.8.8"])
+    result = startup_run(["-p", "80", "8.8.8.8"])
+    assert result.code == plain.code == 3
+    assert _logo_shown(result.err)
+    assert plain.err.startswith("netsentinel: error: ")
+    assert result.err.endswith(plain.err)  # the same refusal, after the logo
+    assert "socket" not in result.events
+    assert result.console.modes == [0x3 | _VT, 0x3]
+
+
+@pytest.mark.parametrize("flags", [[], ["--no-animation"]], ids=["animated", "static"])
+def test_a_drawing_failure_never_stops_the_scan(
+    startup_run: Callable[..., _Startup], flags: list[str]
+) -> None:
+    argv = [*flags, "-p", "22,80", "127.0.0.1"]
+    plain = _plain_run(startup_run, argv)
+    result = startup_run(argv, err=_FailingTty(1))
+    assert result.code == 0
+    assert result.out == plain.out
+    assert result.events.count("socket") == 2
+    assert result.console.modes == [0x3 | _VT, 0x3]
+
+
+def test_a_narrow_terminal_gets_the_stacked_logo(startup_run: Callable[..., _Startup]) -> None:
+    result = startup_run(["--no-animation", "-p", "22", "127.0.0.1"], size=lambda: (50, 40))
+    assert f"\n{_WORDMARK}\n" in _COLOUR.sub("", result.err)
+
+
+@pytest.mark.parametrize(("lines", "animated"), [(10, False), (11, True)])
+def test_a_short_terminal_gets_the_static_logo(
+    startup_run: Callable[..., _Startup], lines: int, animated: bool
+) -> None:
+    result = startup_run(["-p", "22", "127.0.0.1"], size=lambda: (100, lines))
+    assert result.code == 0
+    assert bool(result.sleeps) is animated
+    assert _logo_shown(result.err)
+
+
+def test_an_unknown_terminal_size_falls_back_to_80_by_24(
+    startup_run: Callable[..., _Startup],
+) -> None:
+    def size() -> tuple[int, int]:
+        raise OSError("no size")
+
+    result = startup_run(["-p", "22", "127.0.0.1"], size=size)
+    assert result.code == 0
+    assert len(result.sleeps) == 10
+    assert f"     {_WORDMARK}" in _COLOUR.sub("", result.err)  # 80 columns: side by side
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--help"],
+        ["--version"],
+        ["--list-profiles"],
+        [],
+        ["-p"],
+        ["-p", "22", "--nonsense", "127.0.0.1"],
+        ["-p", "0", "127.0.0.1"],
+        ["-p", "22", "--rate", "0", "127.0.0.1"],
+        ["-p", "22", "--timeout", "nan", "127.0.0.1"],
+        ["-p", "22", "-o", "../outside.txt", "127.0.0.1"],
+    ],
+    ids=[
+        "help",
+        "version",
+        "list-profiles",
+        "no-arguments",
+        "missing-value",
+        "unknown-option",
+        "bad-port",
+        "bad-rate",
+        "bad-timeout",
+        "bad-output",
+    ],
+)
+def test_output_that_never_shows_the_logo(
+    startup_run: Callable[..., _Startup], argv: list[str]
+) -> None:
+    plain = _plain_run(startup_run, argv)
+    result = startup_run(argv)
+    assert (result.code, result.out, result.err) == (plain.code, plain.out, plain.err)
+    assert result.code in {0, 2}
+    assert "\x1b" not in result.out + result.err
+    assert (result.sleeps, result.loads, result.events) == ([], 0, [])
+
+
+def test_the_startup_options_are_documented(run: Callable[..., Run]) -> None:
+    help_text = " ".join(run(["--help"]).out.split())
+    assert "--no-logo" in help_text
+    assert "--no-animation" in help_text
+    assert "--no-color" in help_text
+    assert "NO_COLOR" in help_text
+
+
+# --- the Unicode layouts (P6.1 redesign) ------------------------------------------
+
+
+def _static_for(layout: Layout, columns: int) -> str:
+    return static_logo(logo_frames(__version__, ColourMode.NONE, layout, columns))
+
+
+@pytest.mark.parametrize(
+    ("columns", "layout"),
+    [
+        (120, Layout.LARGE),
+        (119, Layout.LARGE),
+        (118, Layout.MEDIUM),
+        (103, Layout.MEDIUM),
+        (102, Layout.COMPACT),
+        (77, Layout.COMPACT),
+        (76, Layout.ASCII),
+        (50, Layout.ASCII),
+    ],
+)
+def test_a_utf8_terminal_gets_the_largest_layout_that_fits(
+    startup_run: Callable[..., _Startup], columns: int, layout: Layout
+) -> None:
+    result = startup_run(
+        ["--no-animation", "-p", "22", "127.0.0.1"], err=_Utf8Tty(), size=lambda: (columns, 40)
+    )
+    assert result.code == 0
+    assert _COLOUR.sub("", result.err).startswith(_static_for(layout, columns))
+    widest = max(len(line) for line in _COLOUR.sub("", result.err).splitlines())
+    assert widest < columns  # nothing reaches the right edge
+
+
+def test_a_terminal_that_cannot_encode_the_art_gets_the_ascii_logo(
+    startup_run: Callable[..., _Startup],
+) -> None:
+    result = startup_run(
+        ["--no-animation", "-p", "22", "127.0.0.1"], err=_Cp1252Tty(), size=lambda: (150, 40)
+    )
+    assert _COLOUR.sub("", result.err).startswith(_static_for(Layout.ASCII, 150))
+    assert result.err.isascii()
+
+
+@pytest.mark.parametrize("columns", [120, 104, 80])
+def test_the_unicode_animation(startup_run: Callable[..., _Startup], columns: int) -> None:
+    result = startup_run(["-p", "22", "127.0.0.1"], err=_Utf8Tty(), size=lambda: (columns, 40))
+    layout = {120: Layout.LARGE, 104: Layout.MEDIUM, 80: Layout.COMPACT}[columns]
+    frames = logo_frames(__version__, ColourMode.BASIC, layout, columns)
+    assert result.code == 0
+    assert result.sleeps == [0.1] * (len(frames) - 1)  # 10 frames a second
+    assert sum(result.sleeps) <= 1.0 + 1e-9
+    assert f"\x1b[{len(frames[0])}F" in result.err
+    assert result.err.startswith("\x1b[?25l")
+    assert _COLOUR.sub("", result.err).endswith("\x1b[?25h\n")
+    assert result.console.modes == [0x3 | _VT, 0x3]
+
+
+@pytest.mark.parametrize("report_format", ["text", "json", "csv"])
+def test_stdout_and_report_files_are_unchanged_by_the_unicode_logo(
+    startup_run: Callable[..., _Startup], work_dir: Path, report_format: str
+) -> None:
+    def argv(name: str) -> list[str]:
+        return ["-p", "22,80", "--format", report_format, "-o", name, "127.0.0.1"]
+
+    plain_stdout = _plain_run(startup_run, ["-p", "22,80", "--format", report_format, "127.0.0.1"])
+    tty_stdout = startup_run(
+        ["-p", "22,80", "--format", report_format, "127.0.0.1"],
+        err=_Utf8Tty(),
+        size=lambda: (150, 40),
+    )
+    assert tty_stdout.out == plain_stdout.out
+    assert "\x1b" not in tty_stdout.out
+    assert "\u2588" in tty_stdout.err
+    _plain_run(startup_run, argv("plain.out"))
+    startup_run(argv("tty.out"), err=_Utf8Tty(), size=lambda: (150, 40))
+    written = (work_dir / "reports" / "tty.out").read_bytes()
+    assert written == (work_dir / "reports" / "plain.out").read_bytes()
+    assert written.isascii()
+
+
+def test_a_narrower_terminal_during_the_animation_gets_a_logo_that_fits(
+    startup_run: Callable[..., _Startup],
+) -> None:
+    sizes = iter([(120, 40), (120, 40), (120, 40)])
+
+    def size() -> tuple[int, int]:
+        return next(sizes, (80, 40))  # narrowed after the second frame
+
+    result = startup_run(["-p", "22", "127.0.0.1"], err=_Utf8Tty(), size=size)
+    assert result.code == 0
+    assert len(result.sleeps) == 3  # stopped early
+    # The partial frame is erased, then a static logo that fits is drawn.
+    before, erased, after = result.err.partition("\x1b[15F\x1b[J")
+    assert erased
+    assert "\x1b[J" not in before
+    assert _COLOUR.sub("", after) == "\x1b[?25h" + _static_for(Layout.COMPACT, 80)
+    assert result.events.count("socket") == 1  # the scan ran
+    assert result.console.modes == [0x3 | _VT, 0x3]
+
+
+def test_a_failing_size_during_the_animation_falls_back_safely(
+    startup_run: Callable[..., _Startup],
+) -> None:
+    calls = 0
+
+    def size() -> tuple[int, int]:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise OSError("no size any more")
+        return (120, 40)
+
+    result = startup_run(["-p", "22", "127.0.0.1"], err=_Utf8Tty(), size=size)
+    assert result.code == 0
+    assert _COLOUR.sub("", result.err).endswith(_static_for(Layout.COMPACT, 80))  # 80x24 fits
+
+
+def test_ctrl_c_during_the_unicode_animation(startup_run: Callable[..., _Startup]) -> None:
+    calls = 0
+
+    def sleep(_seconds: float) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 5:
+            raise KeyboardInterrupt
+
+    result = startup_run(
+        ["-p", "22", "host.test"], err=_Utf8Tty(), size=lambda: (120, 40), sleep=sleep
+    )
+    assert result.code == 130
+    assert result.out == ""
+    assert result.err.endswith("\x1b[0m\x1b[?25h\nnetsentinel: interrupted\n")
+    assert "dns" not in result.events
+    assert "socket" not in result.events
+    assert result.console.modes == [0x3 | _VT, 0x3]
+
+
+@pytest.mark.parametrize(("lines", "animated"), [(16, False), (17, True)])
+def test_the_large_logo_is_animated_only_when_it_fits_on_screen(
+    startup_run: Callable[..., _Startup], lines: int, animated: bool
+) -> None:
+    result = startup_run(["-p", "22", "127.0.0.1"], err=_Utf8Tty(), size=lambda: (120, lines))
+    assert bool(result.sleeps) is animated
+
+
+@pytest.mark.parametrize(
+    ("flags", "environ"), [(["--no-color"], {}), ([], {"NO_COLOR": "1"})], ids=["flag", "NO_COLOR"]
+)
+def test_the_unicode_logo_without_colour(
+    startup_run: Callable[..., _Startup], flags: list[str], environ: dict[str, str]
+) -> None:
+    result = startup_run(
+        [*flags, "-p", "22", "127.0.0.1"], err=_Utf8Tty(), environ=environ, size=lambda: (120, 40)
+    )
+    assert _COLOUR.search(result.err) is None
+    assert len(result.sleeps) == 10
+    assert "\u2588" in result.err
+
+
+def test_the_unicode_logo_without_ansi_is_plain_and_static(
+    startup_run: Callable[..., _Startup],
+) -> None:
+    result = startup_run(
+        ["-p", "22", "127.0.0.1"],
+        err=_Utf8Tty(),
+        size=lambda: (120, 40),
+        kernel32=lambda: _Console(get_ok=False),
+    )
+    assert result.sleeps == []
+    assert "\x1b" not in result.err
+    assert result.err.startswith(_static_for(Layout.LARGE, 120))
+
+
+def test_the_unicode_logo_never_shows_when_redirected(startup_run: Callable[..., _Startup]) -> None:
+    argv = ["-p", "22", "127.0.0.1"]
+    plain = _plain_run(startup_run, argv)
+    result = startup_run(argv, out=io.StringIO(), err=_Utf8Tty(), size=lambda: (150, 40))
+    assert (result.code, result.out, result.err) == (0, plain.out, plain.err)
+    assert result.loads == 0
+
+
+@pytest.mark.parametrize("columns", [45, 20, 1])
+def test_no_logo_on_a_terminal_too_narrow_for_any(
+    startup_run: Callable[..., _Startup], columns: int
+) -> None:
+    result = startup_run(["-p", "22", "127.0.0.1"], err=_Utf8Tty(), size=lambda: (columns, 40))
+    assert result.code == 0
+    assert result.err == _plain_run(startup_run, ["-p", "22", "127.0.0.1"]).err
+    assert result.sleeps == []
+    assert result.console.modes == [0x3 | _VT, 0x3]  # still restored
+
+
+def test_the_narrowest_stacked_logo(startup_run: Callable[..., _Startup]) -> None:
+    result = startup_run(["--no-animation", "-p", "22", "127.0.0.1"], size=lambda: (46, 40))
+    assert _COLOUR.sub("", result.err).startswith(_static_for(Layout.ASCII, 46))
+
+
+def test_a_terminal_too_narrow_after_a_resize_gets_no_second_logo(
+    startup_run: Callable[..., _Startup],
+) -> None:
+    sizes = iter([(120, 40), (120, 40)])
+    result = startup_run(
+        ["-p", "22", "127.0.0.1"], err=_Utf8Tty(), size=lambda: next(sizes, (30, 40))
+    )
+    assert result.code == 0
+    assert len(result.sleeps) == 2
+    after = result.err.partition("\x1b[15F\x1b[J")[2]
+    assert after == "\x1b[0m\x1b[?25h" + _plain_run(startup_run, ["-p", "22", "127.0.0.1"]).err
+
+
+def test_a_shorter_terminal_during_the_animation_stops_it(
+    startup_run: Callable[..., _Startup],
+) -> None:
+    sizes = iter([(120, 40), (120, 40), (120, 40)])
+    result = startup_run(
+        ["-p", "22", "127.0.0.1"], err=_Utf8Tty(), size=lambda: next(sizes, (120, 12))
+    )
+    assert result.code == 0
+    assert len(result.sleeps) == 3
+    # Erased, and the 15-line logo is not drawn into a 12-line terminal.
+    after = result.err.partition("\x1b[15F\x1b[J")[2]
+    assert after == "\x1b[0m\x1b[?25h" + _plain_run(startup_run, ["-p", "22", "127.0.0.1"]).err
+    assert result.console.modes == [0x3 | _VT, 0x3]
+
+
+@pytest.mark.parametrize(
+    ("resized", "shown"),
+    [
+        ((120, 30), Layout.LARGE),  # shorter but tall enough again: same layout
+        ((104, 16), None),  # narrower and too short for the medium logo
+        ((80, 10), Layout.COMPACT),  # 8 lines fit in 10
+        ((80, 9), None),  # but not in 9
+        ((70, 10), None),  # nor the ASCII logo
+        ((70, 11), Layout.ASCII),
+    ],
+)
+def test_after_a_resize_a_static_logo_is_shown_only_if_it_fits(
+    startup_run: Callable[..., _Startup], resized: tuple[int, int], shown: Layout | None
+) -> None:
+    sizes = iter([(120, 40), (120, 40), (110, 15)])  # the third check fails
+
+    def size() -> tuple[int, int]:
+        return next(sizes, resized)
+
+    result = startup_run(["-p", "22", "127.0.0.1"], err=_Utf8Tty(), size=size)
+    assert result.code == 0
+    assert len(result.sleeps) == 2
+    after = _COLOUR.sub("", result.err.partition("\x1b[15F\x1b[J")[2])
+    plain = _plain_run(startup_run, ["-p", "22", "127.0.0.1"]).err
+    expected = "" if shown is None else _static_for(shown, resized[0])
+    assert after == "\x1b[?25h" + expected + plain
+    assert result.events.count("socket") == 1
+
+
+@pytest.mark.parametrize(
+    "size",
+    [
+        lambda: (_ for _ in ()).throw(TypeError("bad")),
+        lambda: (0, 0),
+        lambda: (-5, 40),
+        lambda: ("wide", 40),
+    ],
+    ids=["raises", "zero", "negative", "not-int"],
+)
+def test_an_unusable_size_means_80_by_24(
+    startup_run: Callable[..., _Startup], size: Callable[[], tuple[int, int]]
+) -> None:
+    result = startup_run(["--no-animation", "-p", "22", "127.0.0.1"], err=_Utf8Tty(), size=size)
+    assert result.code == 0
+    assert _COLOUR.sub("", result.err).startswith(_static_for(Layout.COMPACT, 80))
+
+
+def test_a_stream_whose_encoding_fails_gets_the_ascii_logo(
+    startup_run: Callable[..., _Startup],
+) -> None:
+    class _BrokenEncoding(_Tty):
+        @property
+        def encoding(self) -> str:  # type: ignore[override]
+            raise RuntimeError("detached")
+
+    result = startup_run(
+        ["--no-animation", "-p", "22", "127.0.0.1"], err=_BrokenEncoding(), size=lambda: (150, 40)
+    )
+    assert result.code == 0
+    assert _COLOUR.sub("", result.err).startswith(_static_for(Layout.ASCII, 150))

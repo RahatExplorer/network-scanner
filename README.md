@@ -107,6 +107,23 @@ environment, for example `python -m netsentinel --version`.
 In PowerShell, quote port lists that contain commas (`-p '22,80,443'`):
 unquoted, PowerShell splits them into separate arguments.
 
+When stdout and stderr are both an interactive terminal, NetSentinel shows
+a startup logo on stderr before it scans: a shield emblem and the
+NETSENTINEL wordmark in a violet, magenta and blue gradient, sized to the
+terminal's width (a small ASCII version where the terminal is narrow or its
+encoding cannot show block characters), revealed in about a second where
+the terminal supports ANSI escape sequences. It is never shown
+when either stream is redirected or piped, or with `TERM=dumb`. It is also
+never shown for `--help`, `--version` or `--list-profiles`, for errors in
+the command line itself (an unknown or incomplete option), or for an
+invalid `-o` path, port list, profile, timeout, rate or worker count. It can
+appear before an error about the targets themselves (an invalid target, the
+wrong address family, too many targets or probes, a refused or unresolvable
+address), because those are checked when the scan starts. It never appears
+in a report. `--no-logo` turns it off, `--no-animation` shows it without
+animating, and `--no-color` or the `NO_COLOR` environment variable turns
+off its colors.
+
 ### From a source checkout, without installing
 
 The `netsentinel` command exists only after installation. Without
